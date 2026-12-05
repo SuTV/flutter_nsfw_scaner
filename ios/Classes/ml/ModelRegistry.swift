@@ -191,19 +191,23 @@ final class ModelRegistry {
     // MARK: - Built-in models
 
     private func registerBuiltins() {
-        // ── Bundled (included in app binary) ────────────────────────
+        // ── Downloadable (on-demand) ────────────────────────────────
+        // All built-in models (including OpenNSFW2) are downloaded on demand so
+        // host apps don't inherit unused model weights in their IPA binary.
+        // Mirrors Android's `ModelRegistry.kt`.
 
+        let openNsfw2DefaultUrl = "https://github.com/nexas105/flutter_nsfw_scaner/releases/download/models-v1/OpenNSFW2.mlmodelc.zip"
         let openNsfw2 = ModelDescriptorNative(
             id:                 ModelIds.openNsfw2,
-            displayName:        "OpenNSFW2 (Bundled)",
+            displayName:        "OpenNSFW2",
             description:        "Lightweight NSFW classifier — 11 MB, fast, good baseline.",
             version:            "1.0",
             bundleResourceName: "OpenNSFW2",
-            metadata:           ["inputSize": 224, "framework": "CoreML"]
+            metadata:           ["inputSize": 224, "framework": "CoreML"],
+            downloadUrl:        UserDefaults.standard.string(forKey: "nsfw_model_url_\(ModelIds.openNsfw2)") ?? openNsfw2DefaultUrl,
+            downloadSizeBytes:  11_000_000
         )
         register(descriptor: openNsfw2) { CoreMLEngine(descriptor: $0) }
-
-        // ── Downloadable (on-demand) ────────────────────────────────
 
         let falconsaiDefaultUrl = "https://github.com/nexas105/flutter_nsfw_scaner/releases/download/models-v1/FalconsaiNSFW.mlmodelc.zip"
         let falconsai = ModelDescriptorNative(

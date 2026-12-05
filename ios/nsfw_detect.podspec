@@ -17,5 +17,4 @@ Pod::Spec.new do |s|
   s.swift_version    = '5.9'
   s.frameworks       = 'Photos', 'Vision', 'CoreML', 'AVFoundation', 'CoreVideo'
   s.library          = 'sqlite3'
-  s.resources = ['Assets/**/*.mlmodelc']
 end
