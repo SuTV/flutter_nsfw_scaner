@@ -95,7 +95,9 @@ class ModelRegistry private constructor(appContext: Context) {
         mutex.withLock {
             val cached = loaded[id]
             if (cached != null) {
-                if (cached.loadedDelegate == delegate) return cached
+                val requested = delegate?.lowercase() ?: "cpu"
+                val current = cached.loadedDelegate?.lowercase() ?: "cpu"
+                if (current == requested) return cached
                 // Mismatch — drop and rebuild.
                 loaded.remove(id)
                 cached.unload()
@@ -137,7 +139,9 @@ class ModelRegistry private constructor(appContext: Context) {
         mutex.withLock {
             val cached = loadedDetectors[id]
             if (cached != null) {
-                if (cached.loadedDelegate == delegate) return cached
+                val requested = delegate?.lowercase() ?: "cpu"
+                val current = cached.loadedDelegate?.lowercase() ?: "cpu"
+                if (current == requested) return cached
                 loadedDetectors.remove(id)
                 cached.unload()
             }
