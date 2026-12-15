@@ -375,7 +375,7 @@ class ScanMethodHandler(
                 val filePath = args?.get("filePath") as? String
                 if (filePath == null) { result.error("INVALID_ARGS", "filePath required", null); return }
                 val modelId = (args["modelId"] as? String) ?: ModelIds.OPEN_NSFW_2
-                val detConf = (args["detectionConfidenceThreshold"] as? Number)?.toFloat() ?: 0.25f
+                val detConf = (args["detectionConfidenceThreshold"] as? Number)?.toFloat() ?: 0.16f
                 // #21 — accept optional normalised ROI ({x, y, width, height}, 0..1).
                 val roi = ScanConfiguration.parseRoi(args["roi"])
                 ioScope.launch {
@@ -511,7 +511,7 @@ class ScanMethodHandler(
                 val bytes = args?.get("bytes") as? ByteArray
                 if (bytes == null) { result.error("INVALID_ARGS", "bytes required", null); return }
                 val modelId = (args["modelId"] as? String) ?: ModelIds.OPEN_NSFW_2
-                val detConf = (args["detectionConfidenceThreshold"] as? Number)?.toFloat() ?: 0.25f
+                val detConf = (args["detectionConfidenceThreshold"] as? Number)?.toFloat() ?: 0.16f
                 val roi = ScanConfiguration.parseRoi(args["roi"])
                 ioScope.launch {
                     // Detector-kind models — image-only single-shot. Same

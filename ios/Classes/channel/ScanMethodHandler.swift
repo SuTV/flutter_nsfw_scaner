@@ -578,7 +578,7 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
                 result(FlutterError(code: "INVALID_ARGS", message: "filePath required", details: nil)); return
             }
             let modelId = args?["modelId"] as? String
-            let detConf = Float(args?["detectionConfidenceThreshold"] as? Double ?? 0.25)
+            let detConf = Float(args?["detectionConfidenceThreshold"] as? Double ?? 0.16)
             let iouThr  = Float(args?["iouThreshold"] as? Double ?? 0.45)
             let region  = RoiCropper.Region.from(map: args?["roi"] as? [String: Any])
             Task(priority: .utility) { [weak self] in
@@ -599,7 +599,7 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
                 result(FlutterError(code: "INVALID_ARGS", message: "bytes required", details: nil)); return
             }
             let modelId = args?["modelId"] as? String
-            let detConf = Float(args?["detectionConfidenceThreshold"] as? Double ?? 0.25)
+            let detConf = Float(args?["detectionConfidenceThreshold"] as? Double ?? 0.16)
             let iouThr  = Float(args?["iouThreshold"] as? Double ?? 0.45)
             let region  = RoiCropper.Region.from(map: args?["roi"] as? [String: Any])
             Task(priority: .utility) { [weak self] in
