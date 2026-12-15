@@ -2,7 +2,10 @@ package com.example.nsfw_detect_ios.ml
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
 import android.util.Log
 import org.tensorflow.lite.Interpreter
 import kotlinx.coroutines.sync.Mutex
@@ -10,6 +13,8 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * TFLite object-detection engine for YOLOv8-style NudeNet models.
@@ -108,26 +113,57 @@ class TFLiteDetectorEngine(
         // memory if two coroutines race the same input. Centralising under
         // one lock also lets us reliably recycle the scaled copy.
         return runMutex.withLock {
-            val resized: Bitmap
-            val ownsResized: Boolean
-            if (bitmap.width == inputSize && bitmap.height == inputSize) {
-                resized = bitmap
-                ownsResized = false
+            val inShape = interp.getInputTensor(0).shape()
+            val isNchw = inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3
+            val targetH = if (isNchw) {
+                inShape[2].takeIf { it > 0 } ?: inputSize
             } else {
-                resized = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, true)
-                ownsResized = resized !== bitmap
+                if (inShape.size == 4 && inShape[1] > 0) inShape[1] else inputSize
+            }
+            val targetW = if (isNchw) {
+                inShape[3].takeIf { it > 0 } ?: inputSize
+            } else {
+                if (inShape.size == 4 && inShape[2] > 0) inShape[2] else inputSize
             }
 
+            // Ultralytics YOLOv8 letterbox: preserve aspect ratio on neutral grey (114, 114, 114).
+            val srcW = bitmap.width.coerceAtLeast(1)
+            val srcH = bitmap.height.coerceAtLeast(1)
+            val scale = minOf(targetW.toFloat() / srcW, targetH.toFloat() / srcH)
+            val scaledW = (srcW * scale).roundToInt().coerceIn(1, targetW)
+            val scaledH = (srcH * scale).roundToInt().coerceIn(1, targetH)
+            val padX = (targetW - scaledW) / 2
+            val padY = (targetH - scaledH) / 2
+
+            val letterboxed = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
             try {
-                val inputBuffer = ByteBuffer.allocateDirect(1 * inputSize * inputSize * 3 * 4).apply {
+                val canvas = Canvas(letterboxed)
+                canvas.drawColor(Color.rgb(114, 114, 114))
+                val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+                canvas.drawBitmap(bitmap, null, Rect(padX, padY, padX + scaledW, padY + scaledH), paint)
+
+                val pixelCount = targetW * targetH
+                val pixels = IntArray(pixelCount)
+                letterboxed.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
+
+                val inputBuffer = ByteBuffer.allocateDirect(pixelCount * 3 * 4).apply {
                     order(ByteOrder.nativeOrder())
                 }
-                for (y in 0 until inputSize) {
-                    for (x in 0 until inputSize) {
-                        val pixel = resized.getPixel(x, y)
-                        inputBuffer.putFloat(Color.red(pixel) / 255f)
-                        inputBuffer.putFloat(Color.green(pixel) / 255f)
-                        inputBuffer.putFloat(Color.blue(pixel) / 255f)
+                if (isNchw) {
+                    for (pixel in pixels) {
+                        inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
+                    }
+                    for (pixel in pixels) {
+                        inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
+                    }
+                    for (pixel in pixels) {
+                        inputBuffer.putFloat((pixel and 0xFF) / 255f)
+                    }
+                } else {
+                    for (pixel in pixels) {
+                        inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
+                        inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
+                        inputBuffer.putFloat((pixel and 0xFF) / 255f)
                     }
                 }
                 inputBuffer.rewind()
@@ -141,21 +177,30 @@ class TFLiteDetectorEngine(
                 val numAnchors = outShape[2]
                 val output = Array(1) { Array(CHANNELS) { FloatArray(numAnchors) } }
                 interp.run(inputBuffer, output)
-                parseAndNms(output[0], numAnchors)
+                parseAndNms(output[0], numAnchors, targetW, targetH, padX, padY, scaledW, scaledH)
             } finally {
-                if (ownsResized && !resized.isRecycled) resized.recycle()
+                if (!letterboxed.isRecycled) letterboxed.recycle()
             }
         }
     }
 
     /**
-     * Parse YOLOv8 raw output and apply class-aware NMS. Per-anchor layout:
-     * `[cx, cy, w, h, score_0, …, score_17]` with bbox in input-pixel coords
-     * and scores already sigmoid-activated.
+     * Parse YOLOv8 raw output, invert letterbox padding back into source `[0, 1]`
+     * coordinates, and apply class-aware NMS. Handles both normalized `[0, 1]`
+     * and pixel-space TFLite YOLOv8 exports cleanly.
      */
-    private fun parseAndNms(out: Array<FloatArray>, numAnchors: Int): List<BodyPartDetection> {
-        val candidates = ArrayList<Box>(64)
-        val invSize = 1f / inputSize
+    private fun parseAndNms(
+        out: Array<FloatArray>,
+        numAnchors: Int,
+        targetW: Int,
+        targetH: Int,
+        padX: Int,
+        padY: Int,
+        scaledW: Int,
+        scaledH: Int,
+    ): List<BodyPartDetection> {
+        val rawCandidates = ArrayList<RawBox>(64)
+        var maxCoord = 0f
         for (i in 0 until numAnchors) {
             // Argmax over class scores (channels 4..21).
             var bestScore = 0f
@@ -169,16 +214,29 @@ class TFLiteDetectorEngine(
             }
             if (bestClass < 0 || bestScore < minConfidence) continue
 
-            val cx = out[0][i] * invSize
-            val cy = out[1][i] * invSize
-            val w  = out[2][i] * invSize
-            val h  = out[3][i] * invSize
-            val xMin = (cx - w * 0.5f).coerceIn(0f, 1f)
-            val yMin = (cy - h * 0.5f).coerceIn(0f, 1f)
-            val xMax = (cx + w * 0.5f).coerceIn(0f, 1f)
-            val yMax = (cy + h * 0.5f).coerceIn(0f, 1f)
+            val cx = out[0][i]
+            val cy = out[1][i]
+            val w = out[2][i]
+            val h = out[3][i]
+            maxCoord = maxOf(maxCoord, abs(cx), abs(cy), abs(w), abs(h))
+            rawCandidates.add(RawBox(cx, cy, w, h, bestScore, bestClass))
+        }
+        if (rawCandidates.isEmpty()) return emptyList()
+
+        val coordsNormalized = maxCoord <= 2.0f
+        val candidates = ArrayList<Box>(rawCandidates.size)
+        for (raw in rawCandidates) {
+            val cxPx = if (coordsNormalized) raw.cx * targetW else raw.cx
+            val cyPx = if (coordsNormalized) raw.cy * targetH else raw.cy
+            val wPx = if (coordsNormalized) raw.w * targetW else raw.w
+            val hPx = if (coordsNormalized) raw.h * targetH else raw.h
+
+            val xMin = (((cxPx - wPx * 0.5f) - padX) / scaledW).coerceIn(0f, 1f)
+            val yMin = (((cyPx - hPx * 0.5f) - padY) / scaledH).coerceIn(0f, 1f)
+            val xMax = (((cxPx + wPx * 0.5f) - padX) / scaledW).coerceIn(0f, 1f)
+            val yMax = (((cyPx + hPx * 0.5f) - padY) / scaledH).coerceIn(0f, 1f)
             if (xMax <= xMin || yMax <= yMin) continue
-            candidates.add(Box(xMin, yMin, xMax, yMax, bestScore, bestClass))
+            candidates.add(Box(xMin, yMin, xMax, yMax, raw.score, raw.classIndex))
         }
         if (candidates.isEmpty()) return emptyList()
 
@@ -311,6 +369,11 @@ class TFLiteDetectorEngine(
         Log.w(TAG, "Falling back to CPU: $tag delegate could not be loaded for ${descriptor.id}")
         return false
     }
+
+    private data class RawBox(
+        val cx: Float, val cy: Float, val w: Float, val h: Float,
+        val score: Float, val classIndex: Int,
+    )
 
     /** Internal representation during NMS — normalised top-left coords. */
     private data class Box(

@@ -75,6 +75,8 @@ class TFLiteEngine(
             }
         }
         interpreter = Interpreter(buffer, options)
+        val inShape = interpreter!!.getInputTensor(0).shape()
+        val layout = if (inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3) "NCHW" else "NHWC"
         // #20: surface the *actual* delegate that was applied so callers can
         // tell when we silently fell back to CPU. `loadedDelegate` returns
         // "cpu" instead of (say) "gpu" if the GPU delegate JAR is missing
@@ -83,7 +85,7 @@ class TFLiteEngine(
             null -> "cpu"
             else -> if (delegateActuallyApplied) preferredDelegate else "cpu"
         }
-        Log.i(TAG, "Loaded model ${descriptor.id} (requested=${preferredDelegate ?: "cpu"}, actual=$actualLoadedDelegate)")
+        Log.i(TAG, "Loaded model ${descriptor.id} (requested=${preferredDelegate ?: "cpu"}, actual=$actualLoadedDelegate, inputShape=${inShape.contentToString()}, layout=$layout)")
     }
 
     override fun unload() {
@@ -106,26 +108,54 @@ class TFLiteEngine(
         // memory if two coroutines race the same input. Centralising under
         // one lock also lets us reliably recycle the scaled copy.
         return runMutex.withLock {
+            val inShape = interp.getInputTensor(0).shape()
+            val isNchw = inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3
+            val targetH = if (isNchw) {
+                inShape[2].takeIf { it > 0 } ?: inputSize
+            } else {
+                if (inShape.size == 4 && inShape[1] > 0) inShape[1] else inputSize
+            }
+            val targetW = if (isNchw) {
+                inShape[3].takeIf { it > 0 } ?: inputSize
+            } else {
+                if (inShape.size == 4 && inShape[2] > 0) inShape[2] else inputSize
+            }
+
             val resized: Bitmap
             val ownsResized: Boolean
-            if (bitmap.width == inputSize && bitmap.height == inputSize) {
+            if (bitmap.width == targetW && bitmap.height == targetH) {
                 resized = bitmap
                 ownsResized = false
             } else {
-                resized = Bitmap.createScaledBitmap(bitmap, inputSize, inputSize, true)
+                resized = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
                 ownsResized = resized !== bitmap
             }
 
             try {
-                val inputBuffer = ByteBuffer.allocateDirect(1 * inputSize * inputSize * 3 * 4).apply {
+                val pixelCount = targetW * targetH
+                val pixels = IntArray(pixelCount)
+                resized.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
+
+                val inputBuffer = ByteBuffer.allocateDirect(pixelCount * 3 * 4).apply {
                     order(ByteOrder.nativeOrder())
                 }
-                for (y in 0 until inputSize) {
-                    for (x in 0 until inputSize) {
-                        val pixel = resized.getPixel(x, y)
-                        inputBuffer.putFloat(Color.red(pixel) / 255f)
-                        inputBuffer.putFloat(Color.green(pixel) / 255f)
-                        inputBuffer.putFloat(Color.blue(pixel) / 255f)
+                if (isNchw) {
+                    // PyTorch-converted TFLite classifiers (Falconsai, AdamCodd) take [1, 3, H, W]
+                    // planar RGB channels normalised to [0, 1] (with 2x-1 baked in the graph).
+                    for (pixel in pixels) {
+                        inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
+                    }
+                    for (pixel in pixels) {
+                        inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
+                    }
+                    for (pixel in pixels) {
+                        inputBuffer.putFloat((pixel and 0xFF) / 255f)
+                    }
+                } else {
+                    for (pixel in pixels) {
+                        inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
+                        inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
+                        inputBuffer.putFloat((pixel and 0xFF) / 255f)
                     }
                 }
                 inputBuffer.rewind()

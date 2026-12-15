@@ -1394,7 +1394,10 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
             throw ScanError.frameSamplingFailed
         }
-        let cgImage = try makeCGImage(from: source, maxPixelSize: inputSize)
+        let cgImage = try makeCGImage(
+            from: source,
+            maxPixelSize: Self.effectiveMaxPixelSize(baseInputSize: inputSize, region: region)
+        )
         let map = try await classifyCGImage(cgImage, identifier: filePath, modelId: modelId, detectionConfidence: detectionConfidence, iouThreshold: iouThreshold, region: region)
         return map
     }
@@ -1422,9 +1425,20 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
             return map
         }
 
-        let cgImage = try makeCGImage(from: source, maxPixelSize: inputSize)
+        let cgImage = try makeCGImage(
+            from: source,
+            maxPixelSize: Self.effectiveMaxPixelSize(baseInputSize: inputSize, region: region)
+        )
         let map = try await classifyCGImage(cgImage, identifier: identifier, modelId: modelId, detectionConfidence: detectionConfidence, iouThreshold: iouThreshold, region: region)
         return map
+    }
+
+    private static func effectiveMaxPixelSize(baseInputSize: Int, region: RoiCropper.Region?) -> Int {
+        guard let r = region else { return baseInputSize }
+        let isFull = r.x <= 0.0001 && r.y <= 0.0001 && r.width >= 0.9999 && r.height >= 0.9999
+        if isFull { return baseInputSize }
+        let minExtent = max(0.15, min(r.width, r.height))
+        return min(2048, max(baseInputSize, Int(ceil(Double(baseInputSize) / minExtent))))
     }
 
     private func makeCGImage(from source: CGImageSource, maxPixelSize: Int) throws -> CGImage {
@@ -1441,6 +1455,15 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
     private func classifyCGImage(_ cgImage: CGImage, identifier: String, modelId: String?, detectionConfidence: Float, iouThreshold: Float, region: RoiCropper.Region? = nil) async throws -> [String: Any] {
         let id = modelId ?? ModelIds.openNsfw2
 
+        // Apply optional normalised ROI crop on the full-resolution CGImage first
+        // so sub-region scans keep full detail and avoid pre-crop aspect squashing.
+        var workingImage = cgImage
+        if let region = region,
+           let cropRect = region.pixelRect(forSourceW: cgImage.width, sourceH: cgImage.height),
+           let cropped = cgImage.cropping(to: cropRect) {
+            workingImage = cropped
+        }
+
         // Detector-kind models (NudeNet) need a different inference call —
         // route them through detectorEngine() and aggregate the bounding
         // boxes into a synthetic label list so the result shape stays
@@ -1451,11 +1474,15 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
             let det = try await modelRegistry.detectorEngine(for: id)
             det.setMinConfidence(detectionConfidence)
             let inputSize = det.descriptor.metadata["inputSize"] as? Int ?? 640
-            guard var buffer = cgImage.toPixelBuffer(size: CGSize(width: inputSize, height: inputSize)) else {
+            // Preserve aspect ratio so Vision `.scaleFit` performs clean YOLOv8 letterboxing.
+            let srcW = max(1, workingImage.width)
+            let srcH = max(1, workingImage.height)
+            let maxDim = max(srcW, srcH)
+            let scale = Double(inputSize) / Double(maxDim)
+            let bufW = max(1, Int((Double(srcW) * scale).rounded()))
+            let bufH = max(1, Int((Double(srcH) * scale).rounded()))
+            guard let buffer = workingImage.toPixelBuffer(size: CGSize(width: bufW, height: bufH)) else {
                 throw ScanError.frameSamplingFailed
-            }
-            if let region = region, let cropped = RoiCropper.crop(buffer, region: region) {
-                buffer = cropped
             }
             let detections = try await det.detect(pixelBuffer: buffer)
             return Self.buildDetectorResultMap(identifier: identifier,
@@ -1465,14 +1492,8 @@ final class ScanMethodHandler: NSObject, FlutterPlugin {
         let engine = try await modelRegistry.engine(for: id)
         engine.configure(detectionConfidence: detectionConfidence, iou: iouThreshold)
         let inputSize = engine.descriptor.metadata["inputSize"] as? Int ?? 224
-        guard var buffer = cgImage.toPixelBuffer(size: CGSize(width: inputSize, height: inputSize)) else {
+        guard let buffer = workingImage.toPixelBuffer(size: CGSize(width: inputSize, height: inputSize)) else {
             throw ScanError.frameSamplingFailed
-        }
-        // Task #21 — ROI crop happens before classification. If the crop
-        // collapses (zero-area after clamping) we fall back to the
-        // un-cropped buffer, which is the safer choice for inference.
-        if let region = region, let cropped = RoiCropper.crop(buffer, region: region) {
-            buffer = cropped
         }
         let classification = try await engine.classify(pixelBuffer: buffer)
         return [

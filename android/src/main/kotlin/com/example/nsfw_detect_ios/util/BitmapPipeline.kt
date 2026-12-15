@@ -44,7 +44,8 @@ object BitmapPipeline {
         targetSize: Int,
         roi: ScanConfiguration.NormalizedRect? = null,
     ): Bitmap? {
-        val decoded = decodeDownsampled(uri, contentResolver, targetSize) ?: return null
+        val decodeTarget = effectiveDecodeTarget(targetSize, roi)
+        val decoded = decodeDownsampled(uri, contentResolver, decodeTarget) ?: return null
         val rotation = readExifRotation(uri, contentResolver)
         val rotated = rotateAndRecycle(decoded, rotation)
         return applyRoi(rotated, roi)
@@ -59,7 +60,8 @@ object BitmapPipeline {
         targetSize: Int,
         roi: ScanConfiguration.NormalizedRect? = null,
     ): Bitmap? {
-        val decoded = decodeDownsampledFile(path, targetSize) ?: return null
+        val decodeTarget = effectiveDecodeTarget(targetSize, roi)
+        val decoded = decodeDownsampledFile(path, decodeTarget) ?: return null
         val rotation = try {
             orientationToDegrees(ExifInterface(path).getAttributeInt(
                 ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL,
@@ -77,7 +79,8 @@ object BitmapPipeline {
         targetSize: Int,
         roi: ScanConfiguration.NormalizedRect? = null,
     ): Bitmap? {
-        val decoded = decodeDownsampledBytes(bytes, targetSize) ?: return null
+        val decodeTarget = effectiveDecodeTarget(targetSize, roi)
+        val decoded = decodeDownsampledBytes(bytes, decodeTarget) ?: return null
         val rotation = try {
             orientationToDegrees(ExifInterface(bytes.inputStream()).getAttributeInt(
                 ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL,
@@ -85,6 +88,15 @@ object BitmapPipeline {
         } catch (_: Throwable) { 0 }
         val rotated = rotateAndRecycle(decoded, rotation)
         return applyRoi(rotated, roi)
+    }
+
+    private fun effectiveDecodeTarget(
+        targetSize: Int,
+        roi: ScanConfiguration.NormalizedRect?,
+    ): Int {
+        if (roi == null || roi.isFull || !roi.isValid) return targetSize
+        val minExtent = minOf(roi.width, roi.height).coerceAtLeast(0.15)
+        return (targetSize / minExtent).toInt().coerceIn(targetSize, 2048)
     }
 
     // MARK: - EXIF

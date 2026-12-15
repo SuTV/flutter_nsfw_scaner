@@ -375,6 +375,7 @@ class ScanMethodHandler(
                 val filePath = args?.get("filePath") as? String
                 if (filePath == null) { result.error("INVALID_ARGS", "filePath required", null); return }
                 val modelId = (args["modelId"] as? String) ?: ModelIds.OPEN_NSFW_2
+                val detConf = (args["detectionConfidenceThreshold"] as? Number)?.toFloat() ?: 0.25f
                 // #21 — accept optional normalised ROI ({x, y, width, height}, 0..1).
                 val roi = ScanConfiguration.parseRoi(args["roi"])
                 ioScope.launch {
@@ -388,6 +389,7 @@ class ScanMethodHandler(
                         if (modelRegistry.kind(modelId) == com.example.nsfw_detect_ios.ml.ModelKind.DETECTOR &&
                             !AnimatedImageSampler.isAnimated(filePath)) {
                             val det = modelRegistry.detectorEngine(modelId)
+                            det.setMinConfidence(detConf)
                             val targetSize = (det.descriptor.metadata["inputSize"] as? Number)?.toInt() ?: 640
                             var bmp: Bitmap? = null
                             try {
@@ -509,6 +511,7 @@ class ScanMethodHandler(
                 val bytes = args?.get("bytes") as? ByteArray
                 if (bytes == null) { result.error("INVALID_ARGS", "bytes required", null); return }
                 val modelId = (args["modelId"] as? String) ?: ModelIds.OPEN_NSFW_2
+                val detConf = (args["detectionConfidenceThreshold"] as? Number)?.toFloat() ?: 0.25f
                 val roi = ScanConfiguration.parseRoi(args["roi"])
                 ioScope.launch {
                     // Detector-kind models — image-only single-shot. Same
@@ -518,6 +521,7 @@ class ScanMethodHandler(
                         var bmp: Bitmap? = null
                         try {
                             val det = modelRegistry.detectorEngine(modelId)
+                            det.setMinConfidence(detConf)
                             val targetSize = (det.descriptor.metadata["inputSize"] as? Number)?.toInt() ?: 640
                             bmp = BitmapPipeline.decodeOrientedBytes(bytes, targetSize, roi)
                                 ?: throw Exception("Could not decode bytes")

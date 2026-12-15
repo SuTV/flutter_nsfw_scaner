@@ -133,7 +133,7 @@ final class CoreMLEngine: MLEngine {
         // Build a single reusable Vision request so the per-image fallback
         // path doesn't allocate one per call.
         let req = VNCoreMLRequest(model: model)
-        req.imageCropAndScaleOption = .scaleFit
+        req.imageCropAndScaleOption = .scaleFill
 
         // Discover input and output feature names for the direct batch API.
         let inName = loadedModel.modelDescription.inputDescriptionsByName
