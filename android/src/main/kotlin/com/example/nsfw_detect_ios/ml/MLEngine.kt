@@ -1,6 +1,13 @@
 package com.example.nsfw_detect_ios.ml
 
+import android.content.Context
 import android.graphics.Bitmap
+import java.io.File
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
 
 /**
  * Common surface for all ML inference engines. Lets the scanner swap
@@ -72,40 +79,107 @@ sealed class MLEngineError(message: String) : Exception(message) {
 }
 
 /**
- * Validates that [bytes] looks like a TFLite FlatBuffer model.
+ * Validates the leading FlatBuffer header of a TFLite model without requiring
+ * the full file to be materialized on the Java heap.
  *
- * Real TFLite files carry the FlatBuffer file-identifier `TFL3` at bytes 4..7
- * (per `schema.fbs`). The placeholder ASCII files we ship as bundled
- * stand-ins (and any HTML error page that sneaks past a broken CDN) will not
- * pass this check. Cheap to call — caller still owns the buffer.
- *
- * @throws MLEngineError.ModelCorrupt with a hint when the bytes are clearly
- *   not a TFLite model. Conservative: tiny size or missing magic.
+ * @throws MLEngineError.ModelCorrupt when the length or `TFL3` header is invalid.
  */
-internal fun validateTFLiteBytes(modelId: String, bytes: ByteArray) {
+internal fun validateTFLiteHeader(
+    modelId: String,
+    totalLength: Long,
+    header: ByteArray,
+    headerLength: Int = header.size,
+) {
     // 8 bytes minimum for any FlatBuffer (4-byte root-table offset + 4-byte
     // file-identifier). Real models are always at least several KB; the
     // 619-byte UTF-8 placeholder slips through a length-only check, so we
     // also enforce the magic below.
-    if (bytes.size < 8) {
+    if (totalLength < 8L || headerLength < 8) {
         throw MLEngineError.ModelCorrupt(
             modelId,
-            "file is only ${bytes.size} bytes (expected a TFLite flatbuffer)"
+            "file is only $totalLength bytes (expected a TFLite flatbuffer)"
         )
     }
-    val hasMagic = bytes[4] == 'T'.code.toByte() &&
-        bytes[5] == 'F'.code.toByte() &&
-        bytes[6] == 'L'.code.toByte() &&
-        bytes[7] == '3'.code.toByte()
+    val hasMagic = header[4] == 'T'.code.toByte() &&
+        header[5] == 'F'.code.toByte() &&
+        header[6] == 'L'.code.toByte() &&
+        header[7] == '3'.code.toByte()
     if (!hasMagic) {
         // Hint at the placeholder case so devs don't have to hex-dump.
-        val isPlaceholder = bytes.size < 4096 &&
-            bytes.take(11).toByteArray().toString(Charsets.US_ASCII) == "PLACEHOLDER"
+        val isPlaceholder = totalLength < 4096L &&
+            headerLength >= 11 &&
+            header.copyOfRange(0, 11).toString(Charsets.US_ASCII) == "PLACEHOLDER"
         val reason = if (isPlaceholder) {
             "file is a text placeholder, not a TFLite flatbuffer"
         } else {
             "missing TFLite 'TFL3' file-identifier at offset 4"
         }
         throw MLEngineError.ModelCorrupt(modelId, reason)
+    }
+}
+
+/**
+ * Validates that [bytes] looks like a TFLite FlatBuffer model.
+ */
+internal fun validateTFLiteBytes(modelId: String, bytes: ByteArray) {
+    validateTFLiteHeader(modelId, bytes.size.toLong(), bytes)
+}
+
+/**
+ * Validates and memory-maps a standalone `.tflite` file via [FileChannel.map],
+ * avoiding Java heap `readBytes()` + `ByteBuffer.allocateDirect()` copies.
+ */
+internal fun loadMappedTFLiteFile(modelId: String, file: File): MappedByteBuffer {
+    if (!file.isFile) throw MLEngineError.ModelNotFound(modelId)
+    val length = file.length()
+    if (length > Int.MAX_VALUE.toLong()) {
+        throw MLEngineError.ModelCorrupt(modelId, "model file exceeds 2 GiB ($length bytes)")
+    }
+    return FileInputStream(file).use { fis ->
+        val header = ByteArray(16)
+        var readTotal = 0
+        while (readTotal < header.size) {
+            val n = fis.read(header, readTotal, header.size - readTotal)
+            if (n <= 0) break
+            readTotal += n
+        }
+        validateTFLiteHeader(modelId, length, header, readTotal)
+        fis.channel.map(FileChannel.MapMode.READ_ONLY, 0L, length).apply {
+            order(ByteOrder.nativeOrder())
+        }
+    }
+}
+
+/**
+ * Validates and memory-maps a bundled uncompressed `.tflite` APK asset via
+ * [AssetFileDescriptor] + [FileChannel.map].
+ */
+internal fun loadMappedTFLiteAsset(
+    context: Context,
+    modelId: String,
+    assetName: String,
+): MappedByteBuffer {
+    return context.assets.openFd(assetName).use { afd ->
+        val startOffset = afd.startOffset
+        val length = afd.declaredLength
+        if (length > Int.MAX_VALUE.toLong()) {
+            throw MLEngineError.ModelCorrupt(modelId, "model asset exceeds 2 GiB ($length bytes)")
+        }
+        FileInputStream(afd.fileDescriptor).use { fis ->
+            val channel = fis.channel
+            val toRead = minOf(16L, maxOf(0L, length)).toInt()
+            val header = ByteArray(toRead)
+            val headerBuf = ByteBuffer.wrap(header)
+            var totalRead = 0
+            while (totalRead < toRead) {
+                val n = channel.read(headerBuf, startOffset + totalRead)
+                if (n <= 0) break
+                totalRead += n
+            }
+            validateTFLiteHeader(modelId, length, header, totalRead)
+            channel.map(FileChannel.MapMode.READ_ONLY, startOffset, length).apply {
+                order(ByteOrder.nativeOrder())
+            }
+        }
     }
 }

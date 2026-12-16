@@ -25,6 +25,7 @@ class TFLiteEngine(
 ) : MLEngine {
 
     private var interpreter: Interpreter? = null
+    private var modelBuffer: ByteBuffer? = null
     private var preferredDelegate: String? = null
     private var actualLoadedDelegate: String? = null
 
@@ -50,6 +51,7 @@ class TFLiteEngine(
     override suspend fun load() = loadMutex.withLock {
         if (interpreter != null) return@withLock
         val buffer = loadModelBuffer()
+        modelBuffer = buffer
         val options = Interpreter.Options()
         var delegateActuallyApplied = false
         when (preferredDelegate?.lowercase()) {
@@ -74,7 +76,12 @@ class TFLiteEngine(
                 )
             }
         }
-        interpreter = Interpreter(buffer, options)
+        try {
+            interpreter = Interpreter(buffer, options)
+        } catch (t: Throwable) {
+            modelBuffer = null
+            throw t
+        }
         val inShape = interpreter!!.getInputTensor(0).shape()
         val layout = if (inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3) "NCHW" else "NHWC"
         // #20: surface the *actual* delegate that was applied so callers can
@@ -93,6 +100,7 @@ class TFLiteEngine(
             interpreter?.close()
         } catch (_: Throwable) {}
         interpreter = null
+        modelBuffer = null
         actualLoadedDelegate = null
     }
 
@@ -208,15 +216,7 @@ class TFLiteEngine(
         // Custom-registered model — assetPath is absolute, already validated
         // by ScanMethodHandler.registerModel (sandbox + existence + magic).
         descriptor.customAssetPath?.let { custom ->
-            val file = File(custom)
-            if (!file.isFile) throw MLEngineError.ModelNotFound(descriptor.id)
-            val bytes = file.readBytes()
-            validateTFLiteBytes(descriptor.id, bytes)
-            return ByteBuffer.allocateDirect(bytes.size).apply {
-                order(ByteOrder.nativeOrder())
-                put(bytes)
-                rewind()
-            }
+            return loadMappedTFLiteFile(descriptor.id, File(custom))
         }
 
         // Downloaded model takes precedence — descriptor said it requires download.
@@ -227,13 +227,7 @@ class TFLiteEngine(
                 ?: throw MLEngineError.ModelNotDownloaded(descriptor.id)
             val tfliteFile = resolveTFLiteFile(file)
                 ?: throw MLEngineError.ModelNotFound(descriptor.id)
-            val bytes = tfliteFile.readBytes()
-            validateTFLiteBytes(descriptor.id, bytes)
-            return ByteBuffer.allocateDirect(bytes.size).apply {
-                order(ByteOrder.nativeOrder())
-                put(bytes)
-                rewind()
-            }
+            return loadMappedTFLiteFile(descriptor.id, tfliteFile)
         }
 
         // Bundled in assets/. Asset filename derived from bundleResourceName.
@@ -245,22 +239,12 @@ class TFLiteEngine(
 
         var lastError: Throwable? = null
         for (assetName in candidates) {
-            val bytes: ByteArray = try {
-                context.assets.openFd(assetName).use { afd ->
-                    afd.createInputStream().use { it.readBytes() }
-                }
+            try {
+                return loadMappedTFLiteAsset(context, descriptor.id, assetName)
+            } catch (corrupt: MLEngineError.ModelCorrupt) {
+                throw corrupt
             } catch (t: Throwable) {
                 lastError = t
-                continue
-            }
-            // Validate before allocating direct buffer — a placeholder asset
-            // would otherwise propagate as an opaque TFLite runtime crash
-            // ("did not get magic number") later in Interpreter(buffer, …).
-            validateTFLiteBytes(descriptor.id, bytes)
-            return ByteBuffer.allocateDirect(bytes.size).apply {
-                order(ByteOrder.nativeOrder())
-                put(bytes)
-                rewind()
             }
         }
         Log.w(TAG, "No bundled TFLite asset found for ${descriptor.id}; last error: ${lastError?.message}")

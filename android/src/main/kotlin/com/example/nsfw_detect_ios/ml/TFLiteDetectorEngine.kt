@@ -38,6 +38,7 @@ class TFLiteDetectorEngine(
 ) : MLDetectorEngine {
 
     private var interpreter: Interpreter? = null
+    private var modelBuffer: ByteBuffer? = null
     private var preferredDelegate: String? = null
     private var actualLoadedDelegate: String? = null
 
@@ -64,6 +65,7 @@ class TFLiteDetectorEngine(
     override suspend fun load() = loadMutex.withLock {
         if (interpreter != null) return@withLock
         val buffer = loadModelBuffer()
+        modelBuffer = buffer
         val options = Interpreter.Options()
         var delegateActuallyApplied = false
         when (preferredDelegate?.lowercase()) {
@@ -88,7 +90,12 @@ class TFLiteDetectorEngine(
                 )
             }
         }
-        interpreter = Interpreter(buffer, options)
+        try {
+            interpreter = Interpreter(buffer, options)
+        } catch (t: Throwable) {
+            modelBuffer = null
+            throw t
+        }
         // #20: surface the *actual* delegate that was applied so callers can
         // tell when we silently fell back to CPU.
         actualLoadedDelegate = when (preferredDelegate?.lowercase()) {
@@ -101,6 +108,7 @@ class TFLiteDetectorEngine(
     override fun unload() {
         try { interpreter?.close() } catch (_: Throwable) {}
         interpreter = null
+        modelBuffer = null
         actualLoadedDelegate = null
     }
 
@@ -291,15 +299,7 @@ class TFLiteDetectorEngine(
         // Custom-registered detector — bypass the bundle / download search
         // and read directly from the sandbox-validated absolute path.
         descriptor.customAssetPath?.let { custom ->
-            val file = File(custom)
-            if (!file.isFile) throw MLEngineError.ModelNotFound(descriptor.id)
-            val bytes = file.readBytes()
-            validateTFLiteBytes(descriptor.id, bytes)
-            return ByteBuffer.allocateDirect(bytes.size).apply {
-                order(ByteOrder.nativeOrder())
-                put(bytes)
-                rewind()
-            }
+            return loadMappedTFLiteFile(descriptor.id, File(custom))
         }
 
         if (descriptor.requiresDownload) {
@@ -309,28 +309,16 @@ class TFLiteDetectorEngine(
                 ?: throw MLEngineError.ModelNotDownloaded(descriptor.id)
             val tfliteFile = resolveTFLiteFile(file)
                 ?: throw MLEngineError.ModelNotFound(descriptor.id)
-            val bytes = tfliteFile.readBytes()
-            validateTFLiteBytes(descriptor.id, bytes)
-            return ByteBuffer.allocateDirect(bytes.size).apply {
-                order(ByteOrder.nativeOrder())
-                put(bytes)
-                rewind()
-            }
+            return loadMappedTFLiteFile(descriptor.id, tfliteFile)
         }
 
         val resourceName = descriptor.bundleResourceName ?: descriptor.id
-        val bytes: ByteArray = try {
-            context.assets.openFd("$resourceName.tflite").use { afd ->
-                afd.createInputStream().use { it.readBytes() }
-            }
+        return try {
+            loadMappedTFLiteAsset(context, descriptor.id, "$resourceName.tflite")
+        } catch (corrupt: MLEngineError.ModelCorrupt) {
+            throw corrupt
         } catch (_: Throwable) {
             throw MLEngineError.ModelNotFound(descriptor.id)
-        }
-        validateTFLiteBytes(descriptor.id, bytes)
-        return ByteBuffer.allocateDirect(bytes.size).apply {
-            order(ByteOrder.nativeOrder())
-            put(bytes)
-            rewind()
         }
     }
 

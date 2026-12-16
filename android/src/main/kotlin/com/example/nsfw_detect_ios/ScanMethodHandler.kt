@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import com.example.nsfw_detect_ios.ml.MLEngineError
 import com.example.nsfw_detect_ios.ml.ModelDescriptorNative
 import com.example.nsfw_detect_ios.ml.ModelDownloadManager
@@ -155,6 +156,11 @@ class ScanMethodHandler(
                     } catch (e: Exception) {
                         withContext(Dispatchers.Main) {
                             result.error("PRELOAD_FAILED", e.message, null)
+                        }
+                    } catch (oom: OutOfMemoryError) {
+                        Log.e("NSFW-ScanHandler", "Out of memory preloading $modelId", oom)
+                        withContext(Dispatchers.Main) {
+                            result.error("OUT_OF_MEMORY", "Out of memory: ${oom.message}", null)
                         }
                     }
                 }
@@ -502,6 +508,11 @@ class ScanMethodHandler(
                         }
                     } catch (e: Exception) {
                         withContext(Dispatchers.Main) { result.error("SCAN_FAILED", e.message, null) }
+                    } catch (oom: OutOfMemoryError) {
+                        Log.e("NSFW-ScanHandler", "Out of memory scanning file with $modelId", oom)
+                        withContext(Dispatchers.Main) {
+                            result.error("OUT_OF_MEMORY", "Out of memory: ${oom.message}", null)
+                        }
                     }
                 }
             }
@@ -532,6 +543,11 @@ class ScanMethodHandler(
                             }
                         } catch (e: Exception) {
                             withContext(Dispatchers.Main) { result.error("SCAN_FAILED", e.message, null) }
+                        } catch (oom: OutOfMemoryError) {
+                            Log.e("NSFW-ScanHandler", "Out of memory detecting bytes with $modelId", oom)
+                            withContext(Dispatchers.Main) {
+                                result.error("OUT_OF_MEMORY", "Out of memory: ${oom.message}", null)
+                            }
                         } finally {
                             BitmapPipeline.recycleQuietly(bmp)
                         }
@@ -550,6 +566,11 @@ class ScanMethodHandler(
                         }
                     } catch (e: Exception) {
                         withContext(Dispatchers.Main) { result.error("SCAN_FAILED", e.message, null) }
+                    } catch (oom: OutOfMemoryError) {
+                        Log.e("NSFW-ScanHandler", "Out of memory scanning bytes with $modelId", oom)
+                        withContext(Dispatchers.Main) {
+                            result.error("OUT_OF_MEMORY", "Out of memory: ${oom.message}", null)
+                        }
                     } finally {
                         BitmapPipeline.recycleQuietly(bitmap)
                     }
