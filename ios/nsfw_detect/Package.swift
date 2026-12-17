@@ -6,7 +6,7 @@ import PackageDescription
 let package = Package(
     name: "nsfw_detect",
     platforms: [
-        .iOS("16.0")
+        .iOS("15.0")
     ],
     products: [
         .library(name: "nsfw-detect", targets: ["nsfw_detect"])
