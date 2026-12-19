@@ -117,7 +117,12 @@ class ModelRegistry private constructor(appContext: Context) {
 
         val engine = factory(descriptor)
         engine.setPreferredAcceleratorDelegate(delegate)
-        engine.load()
+        try {
+            engine.load()
+        } catch (t: Throwable) {
+            try { engine.unload() } catch (_: Throwable) {}
+            throw t
+        }
 
         mutex.withLock { loaded[id] = engine }
         return engine
@@ -159,7 +164,12 @@ class ModelRegistry private constructor(appContext: Context) {
 
         val engine = factory(descriptor)
         engine.setPreferredAcceleratorDelegate(delegate)
-        engine.load()
+        try {
+            engine.load()
+        } catch (t: Throwable) {
+            try { engine.unload() } catch (_: Throwable) {}
+            throw t
+        }
 
         mutex.withLock { loadedDetectors[id] = engine }
         return engine

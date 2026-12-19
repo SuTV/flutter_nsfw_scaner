@@ -60,3 +60,8 @@ AGENTS.md
 GEMINI.md
 .venv
 .venv-tflite
+
+# Android / Gradle build outputs
+.gradle/
+android/build/
+local.properties
