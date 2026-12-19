@@ -50,7 +50,12 @@ class TFLiteEngine(
 
     override suspend fun load() = loadMutex.withLock {
         if (interpreter != null) return@withLock
-        val buffer = loadModelBuffer()
+        val buffer = try {
+            loadModelBuffer()
+        } catch (oom: OutOfMemoryError) {
+            System.gc()
+            throw MLEngineError.ModelCorrupt(descriptor.id, "OutOfMemory loading model buffer: ${oom.message}")
+        }
         modelBuffer = buffer
         val options = Interpreter.Options()
         var delegateActuallyApplied = false
