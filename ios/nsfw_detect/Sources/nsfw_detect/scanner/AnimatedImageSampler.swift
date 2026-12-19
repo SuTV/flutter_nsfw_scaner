@@ -122,23 +122,22 @@ enum AnimatedImageSampler {
         var out: [CVPixelBuffer] = []
         out.reserveCapacity(indices.count)
         for index in indices {
-            // Decode-on-demand: one CGImage at a time keeps peak memory low
-            // even for big animated WebPs (which Image I/O happily loads
-            // into RAM as a single decoded bitmap if asked).
-            let cgImage: CGImage? = {
-                if let thumb = CGImageSourceCreateThumbnailAtIndex(source, index, thumbOpts as CFDictionary) {
-                    return thumb
+            autoreleasepool {
+                let cgImage: CGImage? = {
+                    if let thumb = CGImageSourceCreateThumbnailAtIndex(source, index, thumbOpts as CFDictionary) {
+                        return thumb
+                    }
+                    return CGImageSourceCreateImageAtIndex(source, index, nil)
+                }()
+                guard let frame = cgImage,
+                      var buffer = frame.toPixelBuffer(size: targetSize) else {
+                    return
                 }
-                return CGImageSourceCreateImageAtIndex(source, index, nil)
-            }()
-            guard let frame = cgImage,
-                  var buffer = frame.toPixelBuffer(size: targetSize) else {
-                continue
+                if let region = region, let cropped = RoiCropper.crop(buffer, region: region) {
+                    buffer = cropped
+                }
+                out.append(buffer)
             }
-            if let region = region, let cropped = RoiCropper.crop(buffer, region: region) {
-                buffer = cropped
-            }
-            out.append(buffer)
         }
         return out
     }

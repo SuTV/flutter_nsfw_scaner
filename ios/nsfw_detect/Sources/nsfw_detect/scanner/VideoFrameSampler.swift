@@ -144,14 +144,16 @@ final class VideoFrameSampler {
                 var produced: (time: Double, buffer: CVPixelBuffer)? = nil
                 switch result {
                 case .succeeded:
-                    if let img = cgImage, var buffer = img.toPixelBuffer(size: targetSize) {
-                        // ROI crop (before dedupe so the hash reflects the
-                        // pixels the model will actually see).
-                        if let region = region,
-                           let cropped = RoiCropper.crop(buffer, region: region) {
-                            buffer = cropped
+                    autoreleasepool {
+                        if let img = cgImage, var buffer = img.toPixelBuffer(size: targetSize) {
+                            // ROI crop (before dedupe so the hash reflects the
+                            // pixels the model will actually see).
+                            if let region = region,
+                               let cropped = RoiCropper.crop(buffer, region: region) {
+                                buffer = cropped
+                            }
+                            produced = (requestedTime.seconds, buffer)
                         }
-                        produced = (requestedTime.seconds, buffer)
                     }
                 case .failed:
                     if let e = error {
