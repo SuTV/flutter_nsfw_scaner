@@ -26,6 +26,7 @@ class TFLiteEngine(
 
     private var interpreter: Interpreter? = null
     private var modelBuffer: ByteBuffer? = null
+    private var activeDelegate: Any? = null
     private var preferredDelegate: String? = null
     private var actualLoadedDelegate: String? = null
 
@@ -50,18 +51,23 @@ class TFLiteEngine(
 
     override suspend fun load() = loadMutex.withLock {
         if (interpreter != null) return@withLock
+        closeTFLiteDelegateQuietly(activeDelegate)
+        activeDelegate = null
+
         val buffer = try {
             loadModelBuffer()
         } catch (oom: OutOfMemoryError) {
             System.gc()
-            throw MLEngineError.ModelCorrupt(descriptor.id, "OutOfMemory loading model buffer: ${oom.message}")
+            throw MLEngineError.OutOfMemory(
+                descriptor.id,
+                "OutOfMemory loading model buffer: ${oom.message ?: "memory exhausted"}",
+            )
         }
         modelBuffer = buffer
         val options = Interpreter.Options()
-        var delegateActuallyApplied = false
-        when (preferredDelegate?.lowercase()) {
+        val appliedDelegate: Any? = when (preferredDelegate?.lowercase()) {
             "gpu" -> {
-                delegateActuallyApplied = tryAddDelegate(
+                tryAddDelegate(
                     options,
                     listOf(
                         "org.tensorflow.lite.gpu.GpuDelegate",
@@ -71,7 +77,7 @@ class TFLiteEngine(
                 )
             }
             "nnapi" -> {
-                delegateActuallyApplied = tryAddDelegate(
+                tryAddDelegate(
                     options,
                     listOf(
                         "org.tensorflow.lite.nnapi.NnApiDelegate",
@@ -80,14 +86,37 @@ class TFLiteEngine(
                     "NNAPI",
                 )
             }
+            else -> null
         }
+        activeDelegate = appliedDelegate
+        val delegateActuallyApplied = appliedDelegate != null
+
+        val inShape: IntArray
         try {
-            interpreter = Interpreter(buffer, options)
-        } catch (t: Throwable) {
+            val created = Interpreter(buffer, options)
+            interpreter = created
+            inShape = created.getInputTensor(0).shape()
+        } catch (oom: OutOfMemoryError) {
+            val created = interpreter
+            interpreter = null
+            activeDelegate = null
             modelBuffer = null
+            try { created?.close() } catch (_: Throwable) {}
+            closeTFLiteDelegateQuietly(appliedDelegate)
+            System.gc()
+            throw MLEngineError.OutOfMemory(
+                descriptor.id,
+                "OutOfMemory initializing interpreter: ${oom.message ?: "memory exhausted"}",
+            )
+        } catch (t: Throwable) {
+            val created = interpreter
+            interpreter = null
+            activeDelegate = null
+            modelBuffer = null
+            try { created?.close() } catch (_: Throwable) {}
+            closeTFLiteDelegateQuietly(appliedDelegate)
             throw t
         }
-        val inShape = interpreter!!.getInputTensor(0).shape()
         val layout = if (inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3) "NCHW" else "NHWC"
         // #20: surface the *actual* delegate that was applied so callers can
         // tell when we silently fell back to CPU. `loadedDelegate` returns
@@ -101,12 +130,16 @@ class TFLiteEngine(
     }
 
     override fun unload() {
-        try {
-            interpreter?.close()
-        } catch (_: Throwable) {}
+        val interp = interpreter
+        val delegate = activeDelegate
         interpreter = null
+        activeDelegate = null
         modelBuffer = null
         actualLoadedDelegate = null
+        try {
+            interp?.close()
+        } catch (_: Throwable) {}
+        closeTFLiteDelegateQuietly(delegate)
     }
 
     /** Backwards-compatible alias used by older call sites. */
@@ -248,6 +281,8 @@ class TFLiteEngine(
                 return loadMappedTFLiteAsset(context, descriptor.id, assetName)
             } catch (corrupt: MLEngineError.ModelCorrupt) {
                 throw corrupt
+            } catch (oom: OutOfMemoryError) {
+                throw oom
             } catch (t: Throwable) {
                 lastError = t
             }
@@ -268,9 +303,10 @@ class TFLiteEngine(
     // MARK: - Delegate reflection
 
     /**
-     * Try every `candidates` class until one succeeds. Returns `true` when
-     * a delegate was applied, `false` if all candidates failed (caller can
-     * then mark [actualLoadedDelegate] = "cpu" for transparency — #20).
+     * Try every `candidates` class until one succeeds. Returns the applied
+     * delegate instance (so [unload] can release its native handle), or `null`
+     * if all candidates failed (caller can then mark [actualLoadedDelegate] =
+     * "cpu" for transparency — #20).
      *
      * Failure path stops swallowing: every candidate failure logs at WARN
      * with the underlying exception, and a final WARN summarises the
@@ -280,23 +316,31 @@ class TFLiteEngine(
         options: Interpreter.Options,
         candidates: List<String>,
         tag: String,
-    ): Boolean {
+    ): Any? {
         for (className in candidates) {
+            var createdDelegate: Any? = null
             try {
                 val delegateCls = Class.forName(className)
                 val delegate = delegateCls.getDeclaredConstructor().newInstance()
+                createdDelegate = delegate
                 val method = options.javaClass.methods.firstOrNull {
                     it.name == "addDelegate" && it.parameterTypes.size == 1
-                } ?: continue
+                }
+                if (method == null) {
+                    closeTFLiteDelegateQuietly(delegate)
+                    createdDelegate = null
+                    continue
+                }
                 method.invoke(options, delegate)
                 Log.i(TAG, "$tag delegate enabled via $className")
-                return true
+                return delegate
             } catch (t: Throwable) {
+                closeTFLiteDelegateQuietly(createdDelegate)
                 Log.w(TAG, "Falling back to CPU: $tag delegate $className unavailable — ${t.message}", t)
             }
         }
         Log.w(TAG, "Falling back to CPU: $tag delegate could not be loaded for ${descriptor.id}")
-        return false
+        return null
     }
 
     private companion object {

@@ -76,6 +76,29 @@ sealed class MLEngineError(message: String) : Exception(message) {
                 "TFLite flatbuffer (see README → \"Get the model\"). For " +
                 "downloaded models, delete the cached artifact and re-download."
         )
+
+    class OutOfMemory(val modelId: String, val reason: String) :
+        MLEngineError("Out of memory loading ML model $modelId: $reason")
+}
+
+/**
+ * Releases native resources owned by a reflectively instantiated TFLite /
+ * LiteRT delegate (`GpuDelegate`, `NnApiDelegate`). Safe on API 21+ and
+ * idempotent when called with `null`. Must be invoked AFTER
+ * `Interpreter.close()` so the interpreter never touches a freed C++
+ * `TfLiteDelegate*`.
+ */
+internal fun closeTFLiteDelegateQuietly(delegate: Any?) {
+    if (delegate == null) return
+    try {
+        if (delegate is java.io.Closeable) {
+            delegate.close()
+        } else {
+            delegate.javaClass.methods
+                .firstOrNull { it.name == "close" && it.parameterTypes.isEmpty() }
+                ?.invoke(delegate)
+        }
+    } catch (_: Throwable) {}
 }
 
 /**

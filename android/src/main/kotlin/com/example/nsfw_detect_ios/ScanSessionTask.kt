@@ -511,6 +511,10 @@ class ScanSessionTask(
         } catch (e: Exception) {
             Log.e("NSFW-Scan", "Scan failed: ${e.message}", e)
             eventSink.emitError("SCAN_ERROR", e.message ?: "Unknown error")
+        } catch (oom: OutOfMemoryError) {
+            System.gc()
+            Log.e("NSFW-Scan", "Scan failed due to OutOfMemoryError: ${oom.message}", oom)
+            eventSink.emitError("SCAN_ERROR", "Out of memory: ${oom.message}")
         }
     }
 

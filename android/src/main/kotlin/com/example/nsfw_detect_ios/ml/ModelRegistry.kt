@@ -38,9 +38,17 @@ class ModelRegistry private constructor(appContext: Context) {
     private val kinds = mutableMapOf<String, ModelKind>()
     private val loaded = mutableMapOf<String, MLEngine>()
     private val loadedDetectors = mutableMapOf<String, MLDetectorEngine>()
+    private val classifierLoadLocks = mutableMapOf<String, Mutex>()
+    private val detectorLoadLocks = mutableMapOf<String, Mutex>()
 
     /** Coroutine-friendly lock so suspending callers don't block a worker thread. */
     private val mutex = Mutex()
+
+    private suspend fun classifierLoadMutex(id: String): Mutex =
+        mutex.withLock { classifierLoadLocks.getOrPut(id) { Mutex() } }
+
+    private suspend fun detectorLoadMutex(id: String): Mutex =
+        mutex.withLock { detectorLoadLocks.getOrPut(id) { Mutex() } }
 
     init {
         registerBuiltins()
@@ -91,41 +99,62 @@ class ModelRegistry private constructor(appContext: Context) {
      *                 it is unloaded and rebuilt.
      */
     suspend fun engine(id: String, delegate: String? = null): MLEngine {
+        val requested = delegate?.lowercase() ?: "cpu"
+
         // Fast path under coroutine mutex: cache hit + delegate match.
         mutex.withLock {
             val cached = loaded[id]
             if (cached != null) {
-                val requested = delegate?.lowercase() ?: "cpu"
                 val current = cached.loadedDelegate?.lowercase() ?: "cpu"
                 if (current == requested) return cached
-                // Mismatch — drop and rebuild.
-                loaded.remove(id)
-                cached.unload()
             }
         }
 
-        val (descriptor, factory) = synchronized(this) {
-            val d = descriptors[id] ?: throw MLEngineError.ModelNotFound(id)
-            val f = factories[id] ?: throw MLEngineError.ModelNotFound(id)
-            d to f
-        }
+        // Per-model load serialization prevents duplicate concurrent loads
+        // (2x peak RAM + leaked overwritten Interpreter) without blocking
+        // loads of other models or unload()/unloadAll().
+        return classifierLoadMutex(id).withLock {
+            var evicted: MLEngine? = null
+            val hit = mutex.withLock {
+                val cached = loaded[id]
+                if (cached != null) {
+                    val current = cached.loadedDelegate?.lowercase() ?: "cpu"
+                    if (current == requested) return@withLock cached
+                    // Mismatch — drop and rebuild outside mutex.
+                    loaded.remove(id)
+                    evicted = cached
+                }
+                null
+            }
+            if (hit != null) return@withLock hit
+            try { evicted?.unload() } catch (_: Throwable) {}
 
-        // Refuse to build an engine for a downloadable model that isn't on disk.
-        if (descriptor.requiresDownload && !descriptor.isAvailable(appContext)) {
-            throw MLEngineError.ModelNotDownloaded(id)
-        }
+            val (descriptor, factory) = synchronized(this) {
+                val d = descriptors[id] ?: throw MLEngineError.ModelNotFound(id)
+                val f = factories[id] ?: throw MLEngineError.ModelNotFound(id)
+                d to f
+            }
 
-        val engine = factory(descriptor)
-        engine.setPreferredAcceleratorDelegate(delegate)
-        try {
-            engine.load()
-        } catch (t: Throwable) {
-            try { engine.unload() } catch (_: Throwable) {}
-            throw t
-        }
+            // Refuse to build an engine for a downloadable model that isn't on disk.
+            if (descriptor.requiresDownload && !descriptor.isAvailable(appContext)) {
+                throw MLEngineError.ModelNotDownloaded(id)
+            }
 
-        mutex.withLock { loaded[id] = engine }
-        return engine
+            val engine = factory(descriptor)
+            engine.setPreferredAcceleratorDelegate(delegate)
+            try {
+                engine.load()
+            } catch (t: Throwable) {
+                try { engine.unload() } catch (_: Throwable) {}
+                throw t
+            }
+
+            val replaced = mutex.withLock { loaded.put(id, engine) }
+            if (replaced != null && replaced !== engine) {
+                try { replaced.unload() } catch (_: Throwable) {}
+            }
+            engine
+        }
     }
 
     suspend fun preload(id: String) {
@@ -141,38 +170,56 @@ class ModelRegistry private constructor(appContext: Context) {
      * Mirrors [engine] semantics: caches by id and rebuilds on delegate change.
      */
     suspend fun detectorEngine(id: String, delegate: String? = null): MLDetectorEngine {
+        val requested = delegate?.lowercase() ?: "cpu"
+
         mutex.withLock {
             val cached = loadedDetectors[id]
             if (cached != null) {
-                val requested = delegate?.lowercase() ?: "cpu"
                 val current = cached.loadedDelegate?.lowercase() ?: "cpu"
                 if (current == requested) return cached
-                loadedDetectors.remove(id)
-                cached.unload()
             }
         }
 
-        val (descriptor, factory) = synchronized(this) {
-            val d = descriptors[id] ?: throw MLEngineError.ModelNotFound(id)
-            val f = detectorFactories[id] ?: throw MLEngineError.ModelNotFound(id)
-            d to f
-        }
+        return detectorLoadMutex(id).withLock {
+            var evicted: MLDetectorEngine? = null
+            val hit = mutex.withLock {
+                val cached = loadedDetectors[id]
+                if (cached != null) {
+                    val current = cached.loadedDelegate?.lowercase() ?: "cpu"
+                    if (current == requested) return@withLock cached
+                    loadedDetectors.remove(id)
+                    evicted = cached
+                }
+                null
+            }
+            if (hit != null) return@withLock hit
+            try { evicted?.unload() } catch (_: Throwable) {}
 
-        if (descriptor.requiresDownload && !descriptor.isAvailable(appContext)) {
-            throw MLEngineError.ModelNotDownloaded(id)
-        }
+            val (descriptor, factory) = synchronized(this) {
+                val d = descriptors[id] ?: throw MLEngineError.ModelNotFound(id)
+                val f = detectorFactories[id] ?: throw MLEngineError.ModelNotFound(id)
+                d to f
+            }
 
-        val engine = factory(descriptor)
-        engine.setPreferredAcceleratorDelegate(delegate)
-        try {
-            engine.load()
-        } catch (t: Throwable) {
-            try { engine.unload() } catch (_: Throwable) {}
-            throw t
-        }
+            if (descriptor.requiresDownload && !descriptor.isAvailable(appContext)) {
+                throw MLEngineError.ModelNotDownloaded(id)
+            }
 
-        mutex.withLock { loadedDetectors[id] = engine }
-        return engine
+            val engine = factory(descriptor)
+            engine.setPreferredAcceleratorDelegate(delegate)
+            try {
+                engine.load()
+            } catch (t: Throwable) {
+                try { engine.unload() } catch (_: Throwable) {}
+                throw t
+            }
+
+            val replaced = mutex.withLock { loadedDetectors.put(id, engine) }
+            if (replaced != null && replaced !== engine) {
+                try { replaced.unload() } catch (_: Throwable) {}
+            }
+            engine
+        }
     }
 
     suspend fun unloadAll() {

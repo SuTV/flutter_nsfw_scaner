@@ -212,6 +212,10 @@ internal class CameraSessionTask(
             } catch (e: Exception) {
                 Log.w(TAG, "Camera session start failed", e)
                 eventSink.emitCameraError(e.message ?: "camera start failed")
+            } catch (oom: OutOfMemoryError) {
+                System.gc()
+                Log.e(TAG, "Camera session start ran out of memory", oom)
+                eventSink.emitCameraError("Out of memory: ${oom.message}")
             }
         }
     }

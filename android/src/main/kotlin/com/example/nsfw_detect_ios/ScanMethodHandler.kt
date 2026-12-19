@@ -153,11 +153,17 @@ class ScanMethodHandler(
                     try {
                         modelRegistry.preload(modelId)
                         withContext(Dispatchers.Main) { result.success(null) }
+                    } catch (oom: MLEngineError.OutOfMemory) {
+                        Log.e("NSFW-ScanHandler", "Out of memory preloading $modelId", oom)
+                        withContext(Dispatchers.Main) {
+                            result.error("OUT_OF_MEMORY", oom.message, null)
+                        }
                     } catch (e: Exception) {
                         withContext(Dispatchers.Main) {
                             result.error("PRELOAD_FAILED", e.message, null)
                         }
                     } catch (oom: OutOfMemoryError) {
+                        System.gc()
                         Log.e("NSFW-ScanHandler", "Out of memory preloading $modelId", oom)
                         withContext(Dispatchers.Main) {
                             result.error("OUT_OF_MEMORY", "Out of memory: ${oom.message}", null)
@@ -323,8 +329,19 @@ class ScanMethodHandler(
                     try {
                         val map = scanSingleAsset(localId, modelId, roi)
                         withContext(Dispatchers.Main) { result.success(map) }
+                    } catch (oom: MLEngineError.OutOfMemory) {
+                        Log.e("NSFW-ScanHandler", "Out of memory scanning asset $localId", oom)
+                        withContext(Dispatchers.Main) {
+                            result.error("OUT_OF_MEMORY", oom.message, null)
+                        }
                     } catch (e: Exception) {
                         withContext(Dispatchers.Main) { result.error("SCAN_FAILED", e.message, null) }
+                    } catch (oom: OutOfMemoryError) {
+                        System.gc()
+                        Log.e("NSFW-ScanHandler", "Out of memory scanning asset $localId", oom)
+                        withContext(Dispatchers.Main) {
+                            result.error("OUT_OF_MEMORY", "Out of memory: ${oom.message}", null)
+                        }
                     }
                 }
             }
@@ -506,9 +523,15 @@ class ScanMethodHandler(
                             // #1 — never leak the decoded bitmap.
                             BitmapPipeline.recycleQuietly(bitmap)
                         }
+                    } catch (oom: MLEngineError.OutOfMemory) {
+                        Log.e("NSFW-ScanHandler", "Out of memory scanning file with $modelId", oom)
+                        withContext(Dispatchers.Main) {
+                            result.error("OUT_OF_MEMORY", oom.message, null)
+                        }
                     } catch (e: Exception) {
                         withContext(Dispatchers.Main) { result.error("SCAN_FAILED", e.message, null) }
                     } catch (oom: OutOfMemoryError) {
+                        System.gc()
                         Log.e("NSFW-ScanHandler", "Out of memory scanning file with $modelId", oom)
                         withContext(Dispatchers.Main) {
                             result.error("OUT_OF_MEMORY", "Out of memory: ${oom.message}", null)
@@ -541,9 +564,15 @@ class ScanMethodHandler(
                             withContext(Dispatchers.Main) {
                                 result.success(buildDetectorResultMap(identifier, detections))
                             }
+                        } catch (oom: MLEngineError.OutOfMemory) {
+                            Log.e("NSFW-ScanHandler", "Out of memory detecting bytes with $modelId", oom)
+                            withContext(Dispatchers.Main) {
+                                result.error("OUT_OF_MEMORY", oom.message, null)
+                            }
                         } catch (e: Exception) {
                             withContext(Dispatchers.Main) { result.error("SCAN_FAILED", e.message, null) }
                         } catch (oom: OutOfMemoryError) {
+                            System.gc()
                             Log.e("NSFW-ScanHandler", "Out of memory detecting bytes with $modelId", oom)
                             withContext(Dispatchers.Main) {
                                 result.error("OUT_OF_MEMORY", "Out of memory: ${oom.message}", null)
@@ -564,9 +593,15 @@ class ScanMethodHandler(
                         withContext(Dispatchers.Main) {
                             result.success(buildScanResultMap(identifier, "image", labels))
                         }
+                    } catch (oom: MLEngineError.OutOfMemory) {
+                        Log.e("NSFW-ScanHandler", "Out of memory scanning bytes with $modelId", oom)
+                        withContext(Dispatchers.Main) {
+                            result.error("OUT_OF_MEMORY", oom.message, null)
+                        }
                     } catch (e: Exception) {
                         withContext(Dispatchers.Main) { result.error("SCAN_FAILED", e.message, null) }
                     } catch (oom: OutOfMemoryError) {
+                        System.gc()
                         Log.e("NSFW-ScanHandler", "Out of memory scanning bytes with $modelId", oom)
                         withContext(Dispatchers.Main) {
                             result.error("OUT_OF_MEMORY", "Out of memory: ${oom.message}", null)

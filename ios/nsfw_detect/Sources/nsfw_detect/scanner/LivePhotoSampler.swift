@@ -219,14 +219,17 @@ enum LivePhotoSampler {
             generator.generateCGImagesAsynchronously(forTimes: times) { _, cgImage, _, result, _ in
                 lock.lock()
                 defer { lock.unlock() }
-                if result == .succeeded,
-                   let img = cgImage,
-                   var buffer = img.toPixelBuffer(size: targetSize) {
-                    if let region = region,
-                       let cropped = RoiCropper.crop(buffer, region: region) {
-                        buffer = cropped
+                if result == .succeeded {
+                    autoreleasepool {
+                        if let img = cgImage,
+                           var buffer = img.toPixelBuffer(size: targetSize) {
+                            if let region = region,
+                               let cropped = RoiCropper.crop(buffer, region: region) {
+                                buffer = cropped
+                            }
+                            acc.buffers.append(buffer)
+                        }
                     }
-                    acc.buffers.append(buffer)
                 }
                 acc.completed += 1
                 if acc.completed == total && !acc.hasResumed {
