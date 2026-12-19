@@ -24,6 +24,14 @@ interface MLEngine {
     /** Free model resources. Safe to call multiple times. */
     fun unload()
 
+    /**
+     * Coroutine-aware unload that awaits any in-flight [load] or [classify]
+     * before releasing native resources so memory is reclaimed deterministically.
+     */
+    suspend fun unloadSuspend() {
+        unload()
+    }
+
     /** Run inference on one bitmap. Implementations must be safe to call concurrently. */
     suspend fun classify(bitmap: Bitmap): List<NsfwLabel>
 
@@ -99,6 +107,18 @@ internal fun closeTFLiteDelegateQuietly(delegate: Any?) {
                 ?.invoke(delegate)
         }
     } catch (_: Throwable) {}
+}
+
+/**
+ * Computes a safe TFLite CPU thread count: capped to 2 threads on 32-bit
+ * (`armeabi-v7a`) processes to conserve virtual address space (1 MB stack per
+ * XNNPACK pthread), and up to 4 threads on 64-bit processes.
+ */
+internal fun recommendedTFLiteCpuThreads(): Int {
+    if (android.os.Build.SUPPORTED_64_BIT_ABIS.isEmpty()) {
+        return 2
+    }
+    return minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1))
 }
 
 /**

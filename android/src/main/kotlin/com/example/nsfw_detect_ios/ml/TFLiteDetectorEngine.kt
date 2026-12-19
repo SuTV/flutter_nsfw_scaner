@@ -42,6 +42,14 @@ class TFLiteDetectorEngine(
     private var activeDelegate: Any? = null
     private var preferredDelegate: String? = null
     private var actualLoadedDelegate: String? = null
+    private var scratchLetterboxBitmap: Bitmap? = null
+    private var scratchPixels: IntArray? = null
+    private var scratchInputBuffer: ByteBuffer? = null
+    private var scratchOutput: Array<Array<FloatArray>>? = null
+
+    private val nativeLock = Any()
+    private var activeRuns = 0
+    private var pendingUnload = false
 
     private val runMutex = Mutex()
     private val loadMutex = Mutex()
@@ -52,11 +60,13 @@ class TFLiteDetectorEngine(
     private var minConfidence: Float = 0.25f
 
     override val loadedDelegate: String?
-        get() = actualLoadedDelegate
+        get() = synchronized(nativeLock) { actualLoadedDelegate }
 
     override fun setPreferredAcceleratorDelegate(delegate: String?) {
-        if (interpreter != null && actualLoadedDelegate == delegate) return
-        preferredDelegate = delegate
+        synchronized(nativeLock) {
+            if (interpreter != null && !pendingUnload && actualLoadedDelegate == delegate) return
+            preferredDelegate = delegate
+        }
     }
 
     override fun setMinConfidence(minConfidence: Float) {
@@ -64,9 +74,35 @@ class TFLiteDetectorEngine(
     }
 
     override suspend fun load() = loadMutex.withLock {
-        if (interpreter != null) return@withLock
-        closeTFLiteDelegateQuietly(activeDelegate)
-        activeDelegate = null
+        val prevDelegateToClose: Any?
+        var prevBitmapToRecycle: Bitmap? = null
+        synchronized(nativeLock) {
+            if (interpreter != null && !pendingUnload) return@withLock
+            if (interpreter != null && pendingUnload && activeRuns == 0) {
+                val oldInterp = interpreter
+                val oldDel = activeDelegate
+                prevBitmapToRecycle = scratchLetterboxBitmap
+                interpreter = null
+                activeDelegate = null
+                modelBuffer = null
+                actualLoadedDelegate = null
+                scratchLetterboxBitmap = null
+                scratchPixels = null
+                scratchInputBuffer = null
+                scratchOutput = null
+                pendingUnload = false
+                try { oldInterp?.close() } catch (_: Throwable) {}
+                prevDelegateToClose = oldDel
+            } else {
+                pendingUnload = false
+                prevDelegateToClose = activeDelegate
+                activeDelegate = null
+            }
+        }
+        if (prevBitmapToRecycle != null && !prevBitmapToRecycle!!.isRecycled) {
+            try { prevBitmapToRecycle!!.recycle() } catch (_: Throwable) {}
+        }
+        closeTFLiteDelegateQuietly(prevDelegateToClose)
 
         val buffer = try {
             loadModelBuffer()
@@ -77,9 +113,11 @@ class TFLiteDetectorEngine(
                 "OutOfMemory loading model buffer: ${oom.message ?: "memory exhausted"}",
             )
         }
-        modelBuffer = buffer
-        val options = Interpreter.Options()
-        val appliedDelegate: Any? = when (preferredDelegate?.lowercase()) {
+        val requestedPref = synchronized(nativeLock) { preferredDelegate }
+        val options = Interpreter.Options().apply {
+            setNumThreads(recommendedTFLiteCpuThreads())
+        }
+        val appliedDelegate: Any? = when (requestedPref?.lowercase()) {
             "gpu" -> {
                 tryAddDelegate(
                     options,
@@ -102,17 +140,11 @@ class TFLiteDetectorEngine(
             }
             else -> null
         }
-        activeDelegate = appliedDelegate
         val delegateActuallyApplied = appliedDelegate != null
 
-        try {
-            interpreter = Interpreter(buffer, options)
+        val created: Interpreter = try {
+            Interpreter(buffer, options)
         } catch (oom: OutOfMemoryError) {
-            val created = interpreter
-            interpreter = null
-            activeDelegate = null
-            modelBuffer = null
-            try { created?.close() } catch (_: Throwable) {}
             closeTFLiteDelegateQuietly(appliedDelegate)
             System.gc()
             throw MLEngineError.OutOfMemory(
@@ -120,112 +152,229 @@ class TFLiteDetectorEngine(
                 "OutOfMemory initializing interpreter: ${oom.message ?: "memory exhausted"}",
             )
         } catch (t: Throwable) {
-            val created = interpreter
-            interpreter = null
-            activeDelegate = null
-            modelBuffer = null
-            try { created?.close() } catch (_: Throwable) {}
             closeTFLiteDelegateQuietly(appliedDelegate)
             throw t
         }
-        // #20: surface the *actual* delegate that was applied so callers can
-        // tell when we silently fell back to CPU.
-        actualLoadedDelegate = when (preferredDelegate?.lowercase()) {
+        val resolvedDelegate = when (requestedPref?.lowercase()) {
             null -> "cpu"
-            else -> if (delegateActuallyApplied) preferredDelegate else "cpu"
+            else -> if (delegateActuallyApplied) requestedPref else "cpu"
         }
-        Log.i(TAG, "Loaded detector ${descriptor.id} (requested=${preferredDelegate ?: "cpu"}, actual=$actualLoadedDelegate)")
+        var staleInterp: Interpreter? = null
+        var staleDelegate: Any? = null
+        synchronized(nativeLock) {
+            staleInterp = interpreter
+            staleDelegate = activeDelegate
+            interpreter = created
+            modelBuffer = buffer
+            activeDelegate = appliedDelegate
+            actualLoadedDelegate = resolvedDelegate
+            pendingUnload = false
+        }
+        if (staleInterp !== null && staleInterp !== created) {
+            try { staleInterp?.close() } catch (_: Throwable) {}
+        }
+        if (staleDelegate !== null && staleDelegate !== appliedDelegate) {
+            closeTFLiteDelegateQuietly(staleDelegate)
+        }
+        Log.i(TAG, "Loaded detector ${descriptor.id} (requested=${requestedPref ?: "cpu"}, actual=$resolvedDelegate)")
     }
 
     override fun unload() {
-        val interp = interpreter
-        val delegate = activeDelegate
-        interpreter = null
-        activeDelegate = null
-        modelBuffer = null
-        actualLoadedDelegate = null
-        try { interp?.close() } catch (_: Throwable) {}
-        closeTFLiteDelegateQuietly(delegate)
+        var interpToClose: Interpreter? = null
+        var delegateToClose: Any? = null
+        var bitmapToRecycle: Bitmap? = null
+        synchronized(nativeLock) {
+            if (activeRuns > 0) {
+                pendingUnload = true
+                return
+            }
+            pendingUnload = false
+            interpToClose = interpreter
+            delegateToClose = activeDelegate
+            bitmapToRecycle = scratchLetterboxBitmap
+            interpreter = null
+            activeDelegate = null
+            modelBuffer = null
+            actualLoadedDelegate = null
+            scratchLetterboxBitmap = null
+            scratchPixels = null
+            scratchInputBuffer = null
+            scratchOutput = null
+        }
+        if (bitmapToRecycle != null && !bitmapToRecycle!!.isRecycled) {
+            try { bitmapToRecycle!!.recycle() } catch (_: Throwable) {}
+        }
+        try { interpToClose?.close() } catch (_: Throwable) {}
+        closeTFLiteDelegateQuietly(delegateToClose)
+    }
+
+    override suspend fun unloadSuspend() {
+        loadMutex.withLock {
+            runMutex.withLock {
+                unload()
+            }
+        }
+    }
+
+    private fun releaseActiveRun() {
+        var interpToClose: Interpreter? = null
+        var delegateToClose: Any? = null
+        var bitmapToRecycle: Bitmap? = null
+        synchronized(nativeLock) {
+            activeRuns = (activeRuns - 1).coerceAtLeast(0)
+            if (activeRuns == 0 && pendingUnload) {
+                pendingUnload = false
+                interpToClose = interpreter
+                delegateToClose = activeDelegate
+                bitmapToRecycle = scratchLetterboxBitmap
+                interpreter = null
+                activeDelegate = null
+                modelBuffer = null
+                actualLoadedDelegate = null
+                scratchLetterboxBitmap = null
+                scratchPixels = null
+                scratchInputBuffer = null
+                scratchOutput = null
+            }
+        }
+        if (bitmapToRecycle != null && !bitmapToRecycle!!.isRecycled) {
+            try { bitmapToRecycle!!.recycle() } catch (_: Throwable) {}
+        }
+        try { interpToClose?.close() } catch (_: Throwable) {}
+        closeTFLiteDelegateQuietly(delegateToClose)
     }
 
     override suspend fun detect(bitmap: Bitmap): List<BodyPartDetection> {
-        if (interpreter == null) load()
-        val interp = interpreter ?: throw MLEngineError.NotLoaded()
+        for (attempt in 0..1) {
+            val needsLoad = synchronized(nativeLock) { interpreter == null || pendingUnload }
+            if (needsLoad) load()
 
-        // Hold runMutex across the whole pipeline — TFLite Interpreter is
-        // not thread-safe, and Bitmap.createScaledBitmap leaks native pixel
-        // memory if two coroutines race the same input. Centralising under
-        // one lock also lets us reliably recycle the scaled copy.
-        return runMutex.withLock {
-            val inShape = interp.getInputTensor(0).shape()
-            val isNchw = inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3
-            val targetH = if (isNchw) {
-                inShape[2].takeIf { it > 0 } ?: inputSize
-            } else {
-                if (inShape.size == 4 && inShape[1] > 0) inShape[1] else inputSize
+            val detections = runMutex.withLock {
+                val interp = synchronized(nativeLock) {
+                    val current = if (pendingUnload) null else interpreter
+                    if (current != null) activeRuns++
+                    current
+                } ?: return@withLock null
+
+                try {
+                    runDetectLocked(interp, bitmap)
+                } catch (oom: OutOfMemoryError) {
+                    val oldBmp = scratchLetterboxBitmap
+                    scratchLetterboxBitmap = null
+                    scratchPixels = null
+                    scratchInputBuffer = null
+                    scratchOutput = null
+                    if (oldBmp != null && !oldBmp.isRecycled) {
+                        try { oldBmp.recycle() } catch (_: Throwable) {}
+                    }
+                    System.gc()
+                    throw MLEngineError.OutOfMemory(
+                        descriptor.id,
+                        "OutOfMemory running detector: ${oom.message ?: "memory exhausted"}",
+                    )
+                } finally {
+                    releaseActiveRun()
+                }
             }
-            val targetW = if (isNchw) {
-                inShape[3].takeIf { it > 0 } ?: inputSize
-            } else {
-                if (inShape.size == 4 && inShape[2] > 0) inShape[2] else inputSize
+            if (detections != null) return detections
+        }
+        throw MLEngineError.NotLoaded()
+    }
+
+    private fun runDetectLocked(interp: Interpreter, bitmap: Bitmap): List<BodyPartDetection> {
+        val inShape = interp.getInputTensor(0).shape()
+        val isNchw = inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3
+        val targetH = if (isNchw) {
+            inShape[2].takeIf { it > 0 } ?: inputSize
+        } else {
+            if (inShape.size == 4 && inShape[1] > 0) inShape[1] else inputSize
+        }
+        val targetW = if (isNchw) {
+            inShape[3].takeIf { it > 0 } ?: inputSize
+        } else {
+            if (inShape.size == 4 && inShape[2] > 0) inShape[2] else inputSize
+        }
+
+        // Ultralytics YOLOv8 letterbox: preserve aspect ratio on neutral grey (114, 114, 114).
+        val srcW = bitmap.width.coerceAtLeast(1)
+        val srcH = bitmap.height.coerceAtLeast(1)
+        val scale = minOf(targetW.toFloat() / srcW, targetH.toFloat() / srcH)
+        val scaledW = (srcW * scale).roundToInt().coerceIn(1, targetW)
+        val scaledH = (srcH * scale).roundToInt().coerceIn(1, targetH)
+        val padX = (targetW - scaledW) / 2
+        val padY = (targetH - scaledH) / 2
+
+        var letterboxed = scratchLetterboxBitmap
+        if (letterboxed == null ||
+            letterboxed.isRecycled ||
+            letterboxed.width != targetW ||
+            letterboxed.height != targetH
+        ) {
+            if (letterboxed != null && !letterboxed.isRecycled) {
+                try { letterboxed.recycle() } catch (_: Throwable) {}
             }
+            letterboxed = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            scratchLetterboxBitmap = letterboxed
+        }
 
-            // Ultralytics YOLOv8 letterbox: preserve aspect ratio on neutral grey (114, 114, 114).
-            val srcW = bitmap.width.coerceAtLeast(1)
-            val srcH = bitmap.height.coerceAtLeast(1)
-            val scale = minOf(targetW.toFloat() / srcW, targetH.toFloat() / srcH)
-            val scaledW = (srcW * scale).roundToInt().coerceIn(1, targetW)
-            val scaledH = (srcH * scale).roundToInt().coerceIn(1, targetH)
-            val padX = (targetW - scaledW) / 2
-            val padY = (targetH - scaledH) / 2
+        val canvas = Canvas(letterboxed)
+        canvas.drawColor(Color.rgb(114, 114, 114))
+        val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(bitmap, null, Rect(padX, padY, padX + scaledW, padY + scaledH), paint)
 
-            val letterboxed = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            try {
-                val canvas = Canvas(letterboxed)
-                canvas.drawColor(Color.rgb(114, 114, 114))
-                val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-                canvas.drawBitmap(bitmap, null, Rect(padX, padY, padX + scaledW, padY + scaledH), paint)
+        val pixelCount = targetW * targetH
+        var pixels = scratchPixels
+        if (pixels == null || pixels.size != pixelCount) {
+            pixels = IntArray(pixelCount)
+            scratchPixels = pixels
+        }
+        letterboxed.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
 
-                val pixelCount = targetW * targetH
-                val pixels = IntArray(pixelCount)
-                letterboxed.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
-
-                val inputBuffer = ByteBuffer.allocateDirect(pixelCount * 3 * 4).apply {
-                    order(ByteOrder.nativeOrder())
-                }
-                if (isNchw) {
-                    for (pixel in pixels) {
-                        inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
-                    }
-                    for (pixel in pixels) {
-                        inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
-                    }
-                    for (pixel in pixels) {
-                        inputBuffer.putFloat((pixel and 0xFF) / 255f)
-                    }
-                } else {
-                    for (pixel in pixels) {
-                        inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
-                        inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
-                        inputBuffer.putFloat((pixel and 0xFF) / 255f)
-                    }
-                }
-                inputBuffer.rewind()
-
-                // Read output shape from the interpreter — A varies with input size
-                // (8400 for 640, 2100 for 320). Allocate exactly to avoid over-reads.
-                val outShape = interp.getOutputTensor(0).shape()  // [1, 22, A]
-                require(outShape.size == 3 && outShape[1] == CHANNELS) {
-                    "Unexpected detector output shape ${outShape.contentToString()}; expected [1, $CHANNELS, A]"
-                }
-                val numAnchors = outShape[2]
-                val output = Array(1) { Array(CHANNELS) { FloatArray(numAnchors) } }
-                interp.run(inputBuffer, output)
-                parseAndNms(output[0], numAnchors, targetW, targetH, padX, padY, scaledW, scaledH)
-            } finally {
-                if (!letterboxed.isRecycled) letterboxed.recycle()
+        val requiredBytes = pixelCount * 3 * 4
+        var inputBuffer = scratchInputBuffer
+        if (inputBuffer == null || inputBuffer.capacity() != requiredBytes) {
+            inputBuffer = ByteBuffer.allocateDirect(requiredBytes).apply {
+                order(ByteOrder.nativeOrder())
+            }
+            scratchInputBuffer = inputBuffer
+        } else {
+            inputBuffer.clear()
+        }
+        if (isNchw) {
+            for (pixel in pixels) {
+                inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
+            }
+            for (pixel in pixels) {
+                inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
+            }
+            for (pixel in pixels) {
+                inputBuffer.putFloat((pixel and 0xFF) / 255f)
+            }
+        } else {
+            for (pixel in pixels) {
+                inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
+                inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
+                inputBuffer.putFloat((pixel and 0xFF) / 255f)
             }
         }
+        inputBuffer.rewind()
+
+        val outShape = interp.getOutputTensor(0).shape() // [1, 22, A]
+        require(outShape.size == 3 && outShape[1] == CHANNELS) {
+            "Unexpected detector output shape ${outShape.contentToString()}; expected [1, $CHANNELS, A]"
+        }
+        val numAnchors = outShape[2]
+        var output = scratchOutput
+        if (output == null ||
+            output.isEmpty() ||
+            output[0].size != CHANNELS ||
+            output[0][0].size != numAnchors
+        ) {
+            output = Array(1) { Array(CHANNELS) { FloatArray(numAnchors) } }
+            scratchOutput = output
+        }
+        interp.run(inputBuffer, output)
+        return parseAndNms(output[0], numAnchors, targetW, targetH, padX, padY, scaledW, scaledH)
     }
 
     /**

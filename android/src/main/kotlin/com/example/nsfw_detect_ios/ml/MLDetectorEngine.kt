@@ -18,6 +18,14 @@ interface MLDetectorEngine {
     /** Free model resources. Safe to call multiple times. */
     fun unload()
 
+    /**
+     * Coroutine-aware unload that awaits any in-flight [load] or [detect]
+     * before releasing native resources so memory is reclaimed deterministically.
+     */
+    suspend fun unloadSuspend() {
+        unload()
+    }
+
     /** Run object detection on one bitmap. Implementations MUST be safe to call concurrently. */
     suspend fun detect(bitmap: Bitmap): List<BodyPartDetection>
 

@@ -29,6 +29,12 @@ class TFLiteEngine(
     private var activeDelegate: Any? = null
     private var preferredDelegate: String? = null
     private var actualLoadedDelegate: String? = null
+    private var scratchPixels: IntArray? = null
+    private var scratchInputBuffer: ByteBuffer? = null
+
+    private val nativeLock = Any()
+    private var activeRuns = 0
+    private var pendingUnload = false
 
     /** Coarse-grained lock around `Interpreter.run` — TFLite interpreters are not thread-safe. */
     private val runMutex = Mutex()
@@ -40,19 +46,38 @@ class TFLiteEngine(
         (descriptor.metadata["outputSize"] as? Number)?.toInt() ?: DEFAULT_OUTPUT_SIZE
 
     override val loadedDelegate: String?
-        get() = actualLoadedDelegate
+        get() = synchronized(nativeLock) { actualLoadedDelegate }
 
     override fun setPreferredAcceleratorDelegate(delegate: String?) {
-        // If already loaded with this delegate, do nothing. Otherwise the next
-        // load() call will pick it up.
-        if (interpreter != null && actualLoadedDelegate == delegate) return
-        preferredDelegate = delegate
+        synchronized(nativeLock) {
+            if (interpreter != null && !pendingUnload && actualLoadedDelegate == delegate) return
+            preferredDelegate = delegate
+        }
     }
 
     override suspend fun load() = loadMutex.withLock {
-        if (interpreter != null) return@withLock
-        closeTFLiteDelegateQuietly(activeDelegate)
-        activeDelegate = null
+        val prevDelegateToClose: Any? = synchronized(nativeLock) {
+            if (interpreter != null && !pendingUnload) return@withLock
+            if (interpreter != null && pendingUnload && activeRuns == 0) {
+                val oldInterp = interpreter
+                val oldDel = activeDelegate
+                interpreter = null
+                activeDelegate = null
+                modelBuffer = null
+                actualLoadedDelegate = null
+                scratchPixels = null
+                scratchInputBuffer = null
+                pendingUnload = false
+                try { oldInterp?.close() } catch (_: Throwable) {}
+                oldDel
+            } else {
+                pendingUnload = false
+                val d = activeDelegate
+                activeDelegate = null
+                d
+            }
+        }
+        closeTFLiteDelegateQuietly(prevDelegateToClose)
 
         val buffer = try {
             loadModelBuffer()
@@ -63,9 +88,11 @@ class TFLiteEngine(
                 "OutOfMemory loading model buffer: ${oom.message ?: "memory exhausted"}",
             )
         }
-        modelBuffer = buffer
-        val options = Interpreter.Options()
-        val appliedDelegate: Any? = when (preferredDelegate?.lowercase()) {
+        val requestedPref = synchronized(nativeLock) { preferredDelegate }
+        val options = Interpreter.Options().apply {
+            setNumThreads(recommendedTFLiteCpuThreads())
+        }
+        val appliedDelegate: Any? = when (requestedPref?.lowercase()) {
             "gpu" -> {
                 tryAddDelegate(
                     options,
@@ -88,20 +115,14 @@ class TFLiteEngine(
             }
             else -> null
         }
-        activeDelegate = appliedDelegate
         val delegateActuallyApplied = appliedDelegate != null
 
+        val created: Interpreter
         val inShape: IntArray
         try {
-            val created = Interpreter(buffer, options)
-            interpreter = created
+            created = Interpreter(buffer, options)
             inShape = created.getInputTensor(0).shape()
         } catch (oom: OutOfMemoryError) {
-            val created = interpreter
-            interpreter = null
-            activeDelegate = null
-            modelBuffer = null
-            try { created?.close() } catch (_: Throwable) {}
             closeTFLiteDelegateQuietly(appliedDelegate)
             System.gc()
             throw MLEngineError.OutOfMemory(
@@ -109,109 +130,190 @@ class TFLiteEngine(
                 "OutOfMemory initializing interpreter: ${oom.message ?: "memory exhausted"}",
             )
         } catch (t: Throwable) {
-            val created = interpreter
-            interpreter = null
-            activeDelegate = null
-            modelBuffer = null
-            try { created?.close() } catch (_: Throwable) {}
             closeTFLiteDelegateQuietly(appliedDelegate)
             throw t
         }
         val layout = if (inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3) "NCHW" else "NHWC"
-        // #20: surface the *actual* delegate that was applied so callers can
-        // tell when we silently fell back to CPU. `loadedDelegate` returns
-        // "cpu" instead of (say) "gpu" if the GPU delegate JAR is missing
-        // from the host app.
-        actualLoadedDelegate = when (preferredDelegate?.lowercase()) {
+        val resolvedDelegate = when (requestedPref?.lowercase()) {
             null -> "cpu"
-            else -> if (delegateActuallyApplied) preferredDelegate else "cpu"
+            else -> if (delegateActuallyApplied) requestedPref else "cpu"
         }
-        Log.i(TAG, "Loaded model ${descriptor.id} (requested=${preferredDelegate ?: "cpu"}, actual=$actualLoadedDelegate, inputShape=${inShape.contentToString()}, layout=$layout)")
+        var staleInterp: Interpreter? = null
+        var staleDelegate: Any? = null
+        synchronized(nativeLock) {
+            staleInterp = interpreter
+            staleDelegate = activeDelegate
+            interpreter = created
+            modelBuffer = buffer
+            activeDelegate = appliedDelegate
+            actualLoadedDelegate = resolvedDelegate
+            pendingUnload = false
+        }
+        if (staleInterp !== null && staleInterp !== created) {
+            try { staleInterp?.close() } catch (_: Throwable) {}
+        }
+        if (staleDelegate !== null && staleDelegate !== appliedDelegate) {
+            closeTFLiteDelegateQuietly(staleDelegate)
+        }
+        Log.i(TAG, "Loaded model ${descriptor.id} (requested=${requestedPref ?: "cpu"}, actual=$resolvedDelegate, inputShape=${inShape.contentToString()}, layout=$layout)")
     }
 
     override fun unload() {
-        val interp = interpreter
-        val delegate = activeDelegate
-        interpreter = null
-        activeDelegate = null
-        modelBuffer = null
-        actualLoadedDelegate = null
+        var interpToClose: Interpreter? = null
+        var delegateToClose: Any? = null
+        synchronized(nativeLock) {
+            if (activeRuns > 0) {
+                pendingUnload = true
+                return
+            }
+            pendingUnload = false
+            interpToClose = interpreter
+            delegateToClose = activeDelegate
+            interpreter = null
+            activeDelegate = null
+            modelBuffer = null
+            actualLoadedDelegate = null
+            scratchPixels = null
+            scratchInputBuffer = null
+        }
         try {
-            interp?.close()
+            interpToClose?.close()
         } catch (_: Throwable) {}
-        closeTFLiteDelegateQuietly(delegate)
+        closeTFLiteDelegateQuietly(delegateToClose)
+    }
+
+    override suspend fun unloadSuspend() {
+        loadMutex.withLock {
+            runMutex.withLock {
+                unload()
+            }
+        }
     }
 
     /** Backwards-compatible alias used by older call sites. */
     fun close() = unload()
 
+    private fun releaseActiveRun() {
+        var interpToClose: Interpreter? = null
+        var delegateToClose: Any? = null
+        synchronized(nativeLock) {
+            activeRuns = (activeRuns - 1).coerceAtLeast(0)
+            if (activeRuns == 0 && pendingUnload) {
+                pendingUnload = false
+                interpToClose = interpreter
+                delegateToClose = activeDelegate
+                interpreter = null
+                activeDelegate = null
+                modelBuffer = null
+                actualLoadedDelegate = null
+                scratchPixels = null
+                scratchInputBuffer = null
+            }
+        }
+        try {
+            interpToClose?.close()
+        } catch (_: Throwable) {}
+        closeTFLiteDelegateQuietly(delegateToClose)
+    }
+
     override suspend fun classify(bitmap: Bitmap): List<NsfwLabel> {
-        if (interpreter == null) load()
-        val interp = interpreter ?: throw MLEngineError.NotLoaded()
+        for (attempt in 0..1) {
+            val needsLoad = synchronized(nativeLock) { interpreter == null || pendingUnload }
+            if (needsLoad) load()
 
-        // Hold runMutex across the entire pipeline — TFLite Interpreter is
-        // not thread-safe, and Bitmap.createScaledBitmap leaks native pixel
-        // memory if two coroutines race the same input. Centralising under
-        // one lock also lets us reliably recycle the scaled copy.
-        return runMutex.withLock {
-            val inShape = interp.getInputTensor(0).shape()
-            val isNchw = inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3
-            val targetH = if (isNchw) {
-                inShape[2].takeIf { it > 0 } ?: inputSize
-            } else {
-                if (inShape.size == 4 && inShape[1] > 0) inShape[1] else inputSize
+            val labels = runMutex.withLock {
+                val interp = synchronized(nativeLock) {
+                    val current = if (pendingUnload) null else interpreter
+                    if (current != null) activeRuns++
+                    current
+                } ?: return@withLock null
+
+                try {
+                    runClassifyLocked(interp, bitmap)
+                } catch (oom: OutOfMemoryError) {
+                    scratchPixels = null
+                    scratchInputBuffer = null
+                    System.gc()
+                    throw MLEngineError.OutOfMemory(
+                        descriptor.id,
+                        "OutOfMemory running classifier: ${oom.message ?: "memory exhausted"}",
+                    )
+                } finally {
+                    releaseActiveRun()
+                }
             }
-            val targetW = if (isNchw) {
-                inShape[3].takeIf { it > 0 } ?: inputSize
-            } else {
-                if (inShape.size == 4 && inShape[2] > 0) inShape[2] else inputSize
+            if (labels != null) return labels
+        }
+        throw MLEngineError.NotLoaded()
+    }
+
+    private fun runClassifyLocked(interp: Interpreter, bitmap: Bitmap): List<NsfwLabel> {
+        val inShape = interp.getInputTensor(0).shape()
+        val isNchw = inShape.size == 4 && inShape[1] == 3 && inShape[3] != 3
+        val targetH = if (isNchw) {
+            inShape[2].takeIf { it > 0 } ?: inputSize
+        } else {
+            if (inShape.size == 4 && inShape[1] > 0) inShape[1] else inputSize
+        }
+        val targetW = if (isNchw) {
+            inShape[3].takeIf { it > 0 } ?: inputSize
+        } else {
+            if (inShape.size == 4 && inShape[2] > 0) inShape[2] else inputSize
+        }
+
+        val resized: Bitmap
+        val ownsResized: Boolean
+        if (bitmap.width == targetW && bitmap.height == targetH) {
+            resized = bitmap
+            ownsResized = false
+        } else {
+            resized = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
+            ownsResized = resized !== bitmap
+        }
+
+        try {
+            val pixelCount = targetW * targetH
+            var pixels = scratchPixels
+            if (pixels == null || pixels.size != pixelCount) {
+                pixels = IntArray(pixelCount)
+                scratchPixels = pixels
             }
+            resized.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
 
-            val resized: Bitmap
-            val ownsResized: Boolean
-            if (bitmap.width == targetW && bitmap.height == targetH) {
-                resized = bitmap
-                ownsResized = false
-            } else {
-                resized = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
-                ownsResized = resized !== bitmap
-            }
-
-            try {
-                val pixelCount = targetW * targetH
-                val pixels = IntArray(pixelCount)
-                resized.getPixels(pixels, 0, targetW, 0, 0, targetW, targetH)
-
-                val inputBuffer = ByteBuffer.allocateDirect(pixelCount * 3 * 4).apply {
+            val requiredBytes = pixelCount * 3 * 4
+            var inputBuffer = scratchInputBuffer
+            if (inputBuffer == null || inputBuffer.capacity() != requiredBytes) {
+                inputBuffer = ByteBuffer.allocateDirect(requiredBytes).apply {
                     order(ByteOrder.nativeOrder())
                 }
-                if (isNchw) {
-                    // PyTorch-converted TFLite classifiers (Falconsai, AdamCodd) take [1, 3, H, W]
-                    // planar RGB channels normalised to [0, 1] (with 2x-1 baked in the graph).
-                    for (pixel in pixels) {
-                        inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
-                    }
-                    for (pixel in pixels) {
-                        inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
-                    }
-                    for (pixel in pixels) {
-                        inputBuffer.putFloat((pixel and 0xFF) / 255f)
-                    }
-                } else {
-                    for (pixel in pixels) {
-                        inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
-                        inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
-                        inputBuffer.putFloat((pixel and 0xFF) / 255f)
-                    }
-                }
-                inputBuffer.rewind()
-
-                val outputArray = Array(1) { FloatArray(outputSize) }
-                interp.run(inputBuffer, outputArray)
-                parseOutput(outputArray[0])
-            } finally {
-                if (ownsResized && !resized.isRecycled) resized.recycle()
+                scratchInputBuffer = inputBuffer
+            } else {
+                inputBuffer.clear()
             }
+            if (isNchw) {
+                for (pixel in pixels) {
+                    inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
+                }
+                for (pixel in pixels) {
+                    inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
+                }
+                for (pixel in pixels) {
+                    inputBuffer.putFloat((pixel and 0xFF) / 255f)
+                }
+            } else {
+                for (pixel in pixels) {
+                    inputBuffer.putFloat(((pixel shr 16) and 0xFF) / 255f)
+                    inputBuffer.putFloat(((pixel shr 8) and 0xFF) / 255f)
+                    inputBuffer.putFloat((pixel and 0xFF) / 255f)
+                }
+            }
+            inputBuffer.rewind()
+
+            val outputArray = Array(1) { FloatArray(outputSize) }
+            interp.run(inputBuffer, outputArray)
+            return parseOutput(outputArray[0])
+        } finally {
+            if (ownsResized && !resized.isRecycled) resized.recycle()
         }
     }
 

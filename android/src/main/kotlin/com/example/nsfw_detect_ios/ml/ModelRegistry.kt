@@ -127,7 +127,7 @@ class ModelRegistry private constructor(appContext: Context) {
                 null
             }
             if (hit != null) return@withLock hit
-            try { evicted?.unload() } catch (_: Throwable) {}
+            try { evicted?.unloadSuspend() } catch (_: Throwable) {}
 
             val (descriptor, factory) = synchronized(this) {
                 val d = descriptors[id] ?: throw MLEngineError.ModelNotFound(id)
@@ -140,18 +140,43 @@ class ModelRegistry private constructor(appContext: Context) {
                 throw MLEngineError.ModelNotDownloaded(id)
             }
 
-            val engine = factory(descriptor)
+            // On 32-bit processes (armeabi-v7a), proactively evict other cached
+            // models before loading a ~50–80 MB interpreter so virtual address
+            // space never holds multiple TFLite XNNPACK arenas simultaneously.
+            if (android.os.Build.SUPPORTED_64_BIT_ABIS.isEmpty()) {
+                unloadAllExcept(id)
+            }
+
+            var engine = factory(descriptor)
             engine.setPreferredAcceleratorDelegate(delegate)
             try {
                 engine.load()
-            } catch (t: Throwable) {
-                try { engine.unload() } catch (_: Throwable) {}
-                throw t
+            } catch (oom: Throwable) {
+                try { engine.unloadSuspend() } catch (_: Throwable) {}
+                if (oom is MLEngineError.OutOfMemory || oom is OutOfMemoryError) {
+                    val freedAny = unloadAllExcept(id)
+                    System.gc()
+                    if (freedAny) {
+                        val retryEngine = factory(descriptor)
+                        retryEngine.setPreferredAcceleratorDelegate(delegate)
+                        try {
+                            retryEngine.load()
+                            engine = retryEngine
+                        } catch (retryErr: Throwable) {
+                            try { retryEngine.unloadSuspend() } catch (_: Throwable) {}
+                            throw retryErr
+                        }
+                    } else {
+                        throw oom
+                    }
+                } else {
+                    throw oom
+                }
             }
 
             val replaced = mutex.withLock { loaded.put(id, engine) }
             if (replaced != null && replaced !== engine) {
-                try { replaced.unload() } catch (_: Throwable) {}
+                try { replaced.unloadSuspend() } catch (_: Throwable) {}
             }
             engine
         }
@@ -193,7 +218,7 @@ class ModelRegistry private constructor(appContext: Context) {
                 null
             }
             if (hit != null) return@withLock hit
-            try { evicted?.unload() } catch (_: Throwable) {}
+            try { evicted?.unloadSuspend() } catch (_: Throwable) {}
 
             val (descriptor, factory) = synchronized(this) {
                 val d = descriptors[id] ?: throw MLEngineError.ModelNotFound(id)
@@ -205,21 +230,73 @@ class ModelRegistry private constructor(appContext: Context) {
                 throw MLEngineError.ModelNotDownloaded(id)
             }
 
-            val engine = factory(descriptor)
+            if (android.os.Build.SUPPORTED_64_BIT_ABIS.isEmpty()) {
+                unloadAllExcept(id)
+            }
+
+            var engine = factory(descriptor)
             engine.setPreferredAcceleratorDelegate(delegate)
             try {
                 engine.load()
-            } catch (t: Throwable) {
-                try { engine.unload() } catch (_: Throwable) {}
-                throw t
+            } catch (oom: Throwable) {
+                try { engine.unloadSuspend() } catch (_: Throwable) {}
+                if (oom is MLEngineError.OutOfMemory || oom is OutOfMemoryError) {
+                    val freedAny = unloadAllExcept(id)
+                    System.gc()
+                    if (freedAny) {
+                        val retryEngine = factory(descriptor)
+                        retryEngine.setPreferredAcceleratorDelegate(delegate)
+                        try {
+                            retryEngine.load()
+                            engine = retryEngine
+                        } catch (retryErr: Throwable) {
+                            try { retryEngine.unloadSuspend() } catch (_: Throwable) {}
+                            throw retryErr
+                        }
+                    } else {
+                        throw oom
+                    }
+                } else {
+                    throw oom
+                }
             }
 
             val replaced = mutex.withLock { loadedDetectors.put(id, engine) }
             if (replaced != null && replaced !== engine) {
-                try { replaced.unload() } catch (_: Throwable) {}
+                try { replaced.unloadSuspend() } catch (_: Throwable) {}
             }
             engine
         }
+    }
+
+    /**
+     * Unloads all cached classifiers and detectors except [keepId], returning
+     * `true` if at least one resident engine was evicted.
+     */
+    suspend fun unloadAllExcept(keepId: String): Boolean {
+        val classifiers = mutableListOf<MLEngine>()
+        val detectors = mutableListOf<MLDetectorEngine>()
+        mutex.withLock {
+            val clsIter = loaded.entries.iterator()
+            while (clsIter.hasNext()) {
+                val entry = clsIter.next()
+                if (entry.key != keepId) {
+                    classifiers.add(entry.value)
+                    clsIter.remove()
+                }
+            }
+            val detIter = loadedDetectors.entries.iterator()
+            while (detIter.hasNext()) {
+                val entry = detIter.next()
+                if (entry.key != keepId) {
+                    detectors.add(entry.value)
+                    detIter.remove()
+                }
+            }
+        }
+        classifiers.forEach { try { it.unloadSuspend() } catch (_: Throwable) {} }
+        detectors.forEach { try { it.unloadSuspend() } catch (_: Throwable) {} }
+        return classifiers.isNotEmpty() || detectors.isNotEmpty()
     }
 
     suspend fun unloadAll() {
@@ -231,8 +308,8 @@ class ModelRegistry private constructor(appContext: Context) {
             loaded.clear()
             loadedDetectors.clear()
         }
-        classifiers.forEach { it.unload() }
-        detectors.forEach { it.unload() }
+        classifiers.forEach { try { it.unloadSuspend() } catch (_: Throwable) {} }
+        detectors.forEach { try { it.unloadSuspend() } catch (_: Throwable) {} }
     }
 
     suspend fun unload(id: String) {
@@ -242,8 +319,8 @@ class ModelRegistry private constructor(appContext: Context) {
             cls = loaded.remove(id)
             det = loadedDetectors.remove(id)
         }
-        cls?.unload()
-        det?.unload()
+        try { cls?.unloadSuspend() } catch (_: Throwable) {}
+        try { det?.unloadSuspend() } catch (_: Throwable) {}
     }
 
     // MARK: - Dynamic URL configuration
