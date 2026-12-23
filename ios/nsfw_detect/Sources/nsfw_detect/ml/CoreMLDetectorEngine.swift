@@ -128,7 +128,20 @@ final class CoreMLDetectorEngine: MLDetectorEngine {
                 let labelName = (topLabel?.identifier ?? "UNKNOWN")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                     .uppercased()
-                let confidence: Float = topLabel?.confidence ?? obs.confidence
+                // Vision's `VNRecognizedObjectObservation.confidence` carries
+                // the true YOLO box score (matching Android TFLite raw score),
+                // whereas `obs.labels[i].confidence` is the class-normalized
+                // distribution (~0.95-1.00 even on weak 0.26 boxes). Only fall
+                // back to `topLabel.confidence` when `obs.confidence` is absent
+                // or a 1.0 sentinel from a non-NMS custom model.
+                let confidence: Float
+                if let lblConf = topLabel?.confidence,
+                   obs.confidence <= 0 ||
+                   (obs.confidence >= 0.9999 && lblConf < obs.confidence) {
+                    confidence = lblConf
+                } else {
+                    confidence = obs.confidence
+                }
                 if confidence < threshold { continue }
 
                 // Vision boundingBox: origin bottom-left, normalized [0, 1].
