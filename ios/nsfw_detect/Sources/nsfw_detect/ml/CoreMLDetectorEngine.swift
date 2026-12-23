@@ -121,9 +121,13 @@ final class CoreMLDetectorEngine: MLDetectorEngine {
             detections.reserveCapacity(observations.count)
 
             for obs in observations {
-                // Pick the top label for this box.
+                // Pick the top label for this box. Normalise to uppercase to
+                // match Android's TFLiteDetectorEngine (e.g. EraX checkpoints
+                // store lowercase names like "nipple" / "penis").
                 let topLabel = obs.labels.first
-                let labelName = topLabel?.identifier ?? "UNKNOWN"
+                let labelName = (topLabel?.identifier ?? "UNKNOWN")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .uppercased()
                 let confidence: Float = topLabel?.confidence ?? obs.confidence
                 if confidence < threshold { continue }
 

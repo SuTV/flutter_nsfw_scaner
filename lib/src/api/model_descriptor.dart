@@ -66,6 +66,10 @@ class ModelDescriptor {
   static const String falconsai = 'falconsai_nsfw';
   static const String adamcodd = 'adamcodd_nsfw';
   static const String nudenet = 'nudenet';
+  static const String nudenet320n = 'nudenet_320n';
+  static const String erax = 'erax_nsfw';
+  static const String marqo = 'marqo_nsfw';
+  static const String viddexa = 'viddexa_nsfw';
 
   @override
   bool operator ==(Object other) => identical(this, other) || other is ModelDescriptor && id == other.id;

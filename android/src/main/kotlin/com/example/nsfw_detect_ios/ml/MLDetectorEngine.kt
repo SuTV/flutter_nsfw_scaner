@@ -93,11 +93,16 @@ data class BodyPartDetection(
             return when (rawLabel.trim().uppercase()) {
                 "FEMALE_GENITALIA_EXPOSED",
                 "MALE_GENITALIA_EXPOSED",
-                "ANUS_EXPOSED" -> "explicitNudity"
+                "ANUS_EXPOSED",
+                "PENIS",
+                "VAGINA",
+                "ANUS",
+                "MAKE_LOVE" -> "explicitNudity"
 
                 "FEMALE_BREAST_EXPOSED",
                 "MALE_BREAST_EXPOSED",
-                "BUTTOCKS_EXPOSED" -> "nudity"
+                "BUTTOCKS_EXPOSED",
+                "NIPPLE" -> "nudity"
 
                 "FEMALE_GENITALIA_COVERED",
                 "FEMALE_BREAST_COVERED",

@@ -529,6 +529,21 @@ abstract class ModelIds {
 
   /// AdamCodd NSFW classifier model.
   static const String adamcodd = 'adamcodd_nsfw';
+
+  /// NudeNet 640m body-part detector model.
+  static const String nudenet = 'nudenet';
+
+  /// Ultra-compact NudeNet 320n body-part detector model (~2.6–5.6 MB).
+  static const String nudenet320n = 'nudenet_320n';
+
+  /// Ultra-compact EraX-Anti-NSFW-V1.1 YOLO11n explicit detector model (~2.3–4.8 MB).
+  static const String erax = 'erax_nsfw';
+
+  /// Marqo ViT-Tiny 384x384 fast NSFW classifier model (~5.6–10.4 MB).
+  static const String marqo = 'marqo_nsfw';
+
+  /// Viddexa 5-class EfficientNet NSFW grey-zone arbiter (~16.4–32.5 MB).
+  static const String viddexa = 'viddexa_nsfw';
 }
 
 /// iOS Core ML compute-unit preference. Mirrors `MLComputeUnits`.

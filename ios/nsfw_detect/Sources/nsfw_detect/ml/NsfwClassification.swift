@@ -131,9 +131,9 @@ struct NsfwClassification {
             return "safe"
         case "suggestive", "sexy", "revealing", "questionable":
             return "suggestive"
-        case "nudity", "nude", "nsfw", "porn":
+        case "nudity", "nude", "nsfw":
             return "nudity"
-        case "explicit", "explicit_nudity", "explicite", "pornographic", "hentai":
+        case "explicit", "explicit_nudity", "explicite", "porn", "pornographic", "hentai":
             return "explicitNudity"
         default:
             if normalized.hasPrefix("explicit")
@@ -158,5 +158,28 @@ struct NsfwClassification {
             }
             return "unknown"
         }
+    }
+
+    /// Aggregates `(rawClassName, probability)` pairs by canonical category
+    /// (`safe`, `suggestive`, `nudity`, `explicitNudity`) so multi-class models
+    /// (e.g. Viddexa 5-class where `safe` and `drawing` both map to `"safe"`)
+    /// emit one summed probability per canonical category sorted descending.
+    static func aggregateCategoryProbabilities(_ pairs: [(String, Float)]) -> [Label] {
+        guard !pairs.isEmpty else { return [] }
+        var sums: [String: Float] = [:]
+        var order: [String] = []
+        for (rawId, prob) in pairs {
+            guard prob.isFinite else { continue }
+            let cat = canonicalCategory(rawId)
+            if sums[cat] == nil {
+                order.append(cat)
+                sums[cat] = max(0, prob)
+            } else {
+                sums[cat] = (sums[cat] ?? 0) + max(0, prob)
+            }
+        }
+        return order
+            .map { Label(category: $0, confidence: min(1.0, max(0.0, sums[$0] ?? 0))) }
+            .sorted { $0.confidence > $1.confidence }
     }
 }

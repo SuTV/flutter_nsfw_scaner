@@ -309,7 +309,13 @@ class TFLiteEngine(
             }
             inputBuffer.rewind()
 
-            val outputArray = Array(1) { FloatArray(outputSize) }
+            val outShape = interp.getOutputTensor(0).shape()
+            val actualOutSize = if (outShape.isNotEmpty() && outShape.last() > 0) {
+                outShape.last()
+            } else {
+                outputSize
+            }
+            val outputArray = Array(1) { FloatArray(actualOutSize) }
             interp.run(inputBuffer, outputArray)
             return parseOutput(outputArray[0])
         } finally {
@@ -319,35 +325,101 @@ class TFLiteEngine(
 
     // MARK: - Output parsing
 
+    private fun normaliseProbabilitiesOrLogits(raw: FloatArray): FloatArray {
+        if (raw.isEmpty()) return raw
+        var allInRange = true
+        var sum = 0f
+        var maxVal = Float.NEGATIVE_INFINITY
+        for (v in raw) {
+            if (!v.isFinite() || v < -0.001f || v > 1.001f) {
+                allInRange = false
+            }
+            if (v.isFinite()) {
+                sum += v
+                if (v > maxVal) maxVal = v
+            }
+        }
+        if (allInRange && kotlin.math.abs(sum - 1f) < 0.05f) {
+            return FloatArray(raw.size) { raw[it].coerceIn(0f, 1f) }
+        }
+        if (!maxVal.isFinite()) {
+            return FloatArray(raw.size) { 1f / raw.size }
+        }
+        val exps = FloatArray(raw.size)
+        var expSum = 0f
+        for (i in raw.indices) {
+            val e = if (raw[i].isFinite()) kotlin.math.exp((raw[i] - maxVal).toDouble()).toFloat() else 0f
+            exps[i] = e
+            expSum += e
+        }
+        if (expSum <= 0f || !expSum.isFinite()) {
+            return FloatArray(raw.size) { 1f / raw.size }
+        }
+        return FloatArray(raw.size) { (exps[it] / expSum).coerceIn(0f, 1f) }
+    }
+
+    private fun canonicalCategory(rawIdentifier: String): String {
+        val norm = rawIdentifier.trim().lowercase().replace('-', '_').replace(' ', '_')
+        return when (norm) {
+            "safe", "sfw", "normal", "neutral", "drawing", "drawings", "non_nsfw" -> "safe"
+            "suggestive", "sexy", "revealing", "questionable" -> "suggestive"
+            "nudity", "nude", "nsfw" -> "nudity"
+            "explicit", "explicit_nudity", "explicite", "porn", "pornographic", "hentai" -> "explicitNudity"
+            else -> when {
+                norm.startsWith("explicit") || norm.contains("porn") || norm.contains("hentai") -> "explicitNudity"
+                norm.startsWith("nude") || norm.startsWith("nsfw") || norm.startsWith("adult") -> "nudity"
+                norm.startsWith("safe") || norm.startsWith("neutral") || norm.startsWith("draw") -> "safe"
+                norm.startsWith("suggest") || norm.startsWith("sex") || norm.startsWith("reveal") -> "suggestive"
+                else -> "unknown"
+            }
+        }
+    }
+
+    private fun aggregateCategories(rawNames: List<String>, probs: FloatArray): List<NsfwLabel> {
+        val sums = LinkedHashMap<String, Float>()
+        val count = minOf(rawNames.size, probs.size)
+        for (i in 0 until count) {
+            val p = probs[i]
+            if (!p.isFinite()) continue
+            val cat = canonicalCategory(rawNames[i])
+            sums[cat] = (sums[cat] ?: 0f) + p.coerceAtLeast(0f)
+        }
+        return sums.entries
+            .map { NsfwLabel(it.key, it.value.coerceIn(0f, 1f)) }
+            .sortedByDescending { it.confidence }
+    }
+
     private fun parseOutput(raw: FloatArray): List<NsfwLabel> {
         val n = raw.size
+        if (n <= 0) return emptyList()
+        val probs = normaliseProbabilitiesOrLogits(raw)
+
+        val configuredLabels = (descriptor.metadata["classLabels"] as? List<*>)
+            ?.mapNotNull { it?.toString()?.trim()?.takeIf(String::isNotEmpty) }
+        if (configuredLabels != null && configuredLabels.size == n) {
+            return aggregateCategories(configuredLabels, probs)
+        }
+
         if (n == 2) {
-            // All currently supported TFLite models are 2-class:
-            //   - OpenNSFW2:   [safe, nudity]
-            //   - Falconsai:   [normal, nsfw]   (semantic: [safe, nudity])
-            //   - AdamCodd:    [sfw, nsfw]      (semantic: [safe, nudity])
-            //
-            // For Falconsai/AdamCodd, the converted .tflite has softmax baked
-            // into the graph (see tools/convert_models.py), so raw[0] and
-            // raw[1] are already probabilities in [0, 1].
             return listOf(
-                NsfwLabel("safe", raw[0]),
-                NsfwLabel("nudity", raw[1]),
+                NsfwLabel("safe", probs[0]),
+                NsfwLabel("nudity", probs[1]),
             ).sortedByDescending { it.confidence }
         }
 
-        // Defensive fallback for unexpected output shapes — collapse to a
-        // 2-class view by treating raw[0] as safe and the last logit as nsfw.
-        if (n > 0) {
-            val safe = raw[0]
-            val nsfw = if (n > 1) raw[n - 1] else (1f - safe)
-            return listOf(
-                NsfwLabel("safe", safe),
-                NsfwLabel("nudity", nsfw),
-            ).sortedByDescending { it.confidence }
+        if (n == 4) {
+            return aggregateCategories(
+                listOf("safe", "suggestive", "nudity", "explicitNudity"),
+                probs,
+            )
         }
 
-        return emptyList()
+        val safe = probs[0]
+        val nsfw = if (n > 1) probs[n - 1] else (1f - safe).coerceIn(0f, 1f)
+        return listOf(
+            NsfwLabel("safe", safe),
+            NsfwLabel("nudity", nsfw),
+        ).sortedByDescending { it.confidence }
     }
 
     // MARK: - Asset loading

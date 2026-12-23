@@ -128,6 +128,10 @@ enum ModelIds {
     /// Object-detection model — body-part bounding boxes, NudeNet-style.
     /// Registered as a `MLDetectorEngine`, not `MLEngine`.
     static let nudenet      = "nudenet"
+    static let nudenet320n  = "nudenet_320n"
+    static let erax         = "erax_nsfw"
+    static let marqo        = "marqo_nsfw"
+    static let viddexa      = "viddexa_nsfw"
 }
 
 enum ScanError: Error {

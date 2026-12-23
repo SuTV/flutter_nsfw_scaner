@@ -16,6 +16,15 @@ void main() {
       'MALE_BREAST_EXPOSED',
       'BUTTOCKS_EXPOSED',
     };
+    const eraxExplicit = {
+      'PENIS',
+      'VAGINA',
+      'ANUS',
+      'MAKE_LOVE',
+    };
+    const eraxNudity = {
+      'NIPPLE',
+    };
     const suggestive = {
       'FEMALE_GENITALIA_COVERED',
       'FEMALE_BREAST_COVERED',
@@ -93,6 +102,37 @@ void main() {
         BodyPartDetection.aggregateCategoryFromLabel('  Anus_Exposed  '),
         NsfwCategory.explicitNudity,
       );
+      expect(
+        BodyPartDetection.aggregateCategoryFromLabel('penis'),
+        NsfwCategory.explicitNudity,
+      );
+      expect(
+        BodyPartDetection.aggregateCategoryFromLabel('make_love'),
+        NsfwCategory.explicitNudity,
+      );
+      expect(
+        BodyPartDetection.aggregateCategoryFromLabel('nipple'),
+        NsfwCategory.nudity,
+      );
+    });
+
+    test('all 5 EraX labels are bucketed into explicitNudity or nudity', () {
+      final allEraX = <String>{...eraxExplicit, ...eraxNudity};
+      expect(allEraX.length, 5);
+      for (final label in eraxExplicit) {
+        expect(
+          BodyPartDetection.aggregateCategoryFromLabel(label),
+          NsfwCategory.explicitNudity,
+          reason: label,
+        );
+      }
+      for (final label in eraxNudity) {
+        expect(
+          BodyPartDetection.aggregateCategoryFromLabel(label),
+          NsfwCategory.nudity,
+          reason: label,
+        );
+      }
     });
 
     test('all 18 NudeNet labels are bucketed (none falls through)', () {

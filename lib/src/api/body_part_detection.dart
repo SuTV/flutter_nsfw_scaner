@@ -178,16 +178,21 @@ class BodyPartDetection {
   static NsfwCategory aggregateCategoryFromLabel(String rawLabel) {
     final normalized = rawLabel.trim().toUpperCase();
     switch (normalized) {
-      // ── Explicit (exposed genitalia / anus) ──────────────────────────────
+      // ── Explicit (exposed genitalia / anus / sexual act — NudeNet & EraX) ──
       case 'FEMALE_GENITALIA_EXPOSED':
       case 'MALE_GENITALIA_EXPOSED':
       case 'ANUS_EXPOSED':
+      case 'PENIS':
+      case 'VAGINA':
+      case 'ANUS':
+      case 'MAKE_LOVE':
         return NsfwCategory.explicitNudity;
 
-      // ── Nudity (exposed breast / buttocks) ───────────────────────────────
+      // ── Nudity (exposed breast / nipple / buttocks — NudeNet & EraX) ───────
       case 'FEMALE_BREAST_EXPOSED':
       case 'MALE_BREAST_EXPOSED':
       case 'BUTTOCKS_EXPOSED':
+      case 'NIPPLE':
         return NsfwCategory.nudity;
 
       // ── Suggestive (covered intimate parts) ──────────────────────────────

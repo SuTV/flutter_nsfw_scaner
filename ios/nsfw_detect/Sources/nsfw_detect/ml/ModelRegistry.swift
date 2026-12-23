@@ -241,6 +241,7 @@ final class ModelRegistry {
         // as the other downloadable models. Override at runtime via
         // `setModelDownloadUrl`.
         let nudenetDefaultUrl = "https://github.com/nexas105/flutter_nsfw_scaner/releases/download/models-v1/NudeNetDetector.mlmodelc.zip"
+        let defaultReleaseBase = nudenetDefaultUrl.replacingOccurrences(of: "/NudeNetDetector.mlmodelc.zip", with: "")
         let nudenet = ModelDescriptorNative(
             id:                 ModelIds.nudenet,
             displayName:        "NudeNet (Detection)",
@@ -256,6 +257,71 @@ final class ModelRegistry {
             downloadSizeBytes:  48_000_000
         )
         register(detectorDescriptor: nudenet) { CoreMLDetectorEngine(descriptor: $0) }
+
+        let nudenet320n = ModelDescriptorNative(
+            id:                 ModelIds.nudenet320n,
+            displayName:        "NudeNet 320n (Compact Detection)",
+            description:        "Ultra-compact 18-class body-part detector (YOLOv8n, 320). ~5.6 MB download.",
+            version:            "3.4",
+            bundleResourceName: "NudeNet320n",
+            metadata: [
+                "inputSize": 320,
+                "framework": "CoreML",
+                "kind":      "detector",
+            ],
+            downloadUrl:        UserDefaults.standard.string(forKey: "nsfw_model_url_\(ModelIds.nudenet320n)") ?? "\(defaultReleaseBase)/NudeNet320n.mlmodelc.zip",
+            downloadSizeBytes:  5_620_446
+        )
+        register(detectorDescriptor: nudenet320n) { CoreMLDetectorEngine(descriptor: $0) }
+
+        let erax = ModelDescriptorNative(
+            id:                 ModelIds.erax,
+            displayName:        "EraX YOLO11n (Anatomical Detection)",
+            description:        "Ultra-compact 5-class explicit anatomical detector (YOLO11n, 640). ~4.8 MB download.",
+            version:            "1.1",
+            bundleResourceName: "EraXYolo11n",
+            metadata: [
+                "inputSize":   640,
+                "framework":   "CoreML",
+                "kind":        "detector",
+                "classLabels": ["ANUS", "MAKE_LOVE", "NIPPLE", "PENIS", "VAGINA"],
+            ],
+            downloadUrl:        UserDefaults.standard.string(forKey: "nsfw_model_url_\(ModelIds.erax)") ?? "\(defaultReleaseBase)/EraXYolo11n.mlmodelc.zip",
+            downloadSizeBytes:  4_830_519
+        )
+        register(detectorDescriptor: erax) { CoreMLDetectorEngine(descriptor: $0) }
+
+        let marqo = ModelDescriptorNative(
+            id:                 ModelIds.marqo,
+            displayName:        "Marqo ViT-Tiny 384 NSFW",
+            description:        "Fast high-accuracy ViT-Tiny 384 NSFW classifier. ~10.4 MB download.",
+            version:            "1.0",
+            bundleResourceName: "MarqoNSFW",
+            metadata: [
+                "inputSize":   384,
+                "framework":   "CoreML",
+                "classLabels": ["safe", "nudity"],
+            ],
+            downloadUrl:        UserDefaults.standard.string(forKey: "nsfw_model_url_\(ModelIds.marqo)") ?? "\(defaultReleaseBase)/MarqoNSFW.mlmodelc.zip",
+            downloadSizeBytes:  10_380_840
+        )
+        register(descriptor: marqo) { CoreMLEngine(descriptor: $0) }
+
+        let viddexa = ModelDescriptorNative(
+            id:                 ModelIds.viddexa,
+            displayName:        "Viddexa 5-Class NSFW Mini",
+            description:        "Multi-class grey-zone NSFW arbiter (safe/suggestive/nudity/explicit). ~32.5 MB download.",
+            version:            "2.0",
+            bundleResourceName: "ViddexaNSFW",
+            metadata: [
+                "inputSize":   380,
+                "framework":   "CoreML",
+                "classLabels": ["safe", "suggestive", "nudity", "explicitNudity"],
+            ],
+            downloadUrl:        UserDefaults.standard.string(forKey: "nsfw_model_url_\(ModelIds.viddexa)") ?? "\(defaultReleaseBase)/ViddexaNSFW.mlmodelc.zip",
+            downloadSizeBytes:  32_529_282
+        )
+        register(descriptor: viddexa) { CoreMLEngine(descriptor: $0) }
     }
 
     // MARK: - Dynamic URL configuration

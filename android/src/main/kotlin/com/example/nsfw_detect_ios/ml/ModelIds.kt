@@ -11,6 +11,12 @@ object ModelIds {
     const val FALCONSAI = "falconsai_nsfw"
     const val ADAMCODD = "adamcodd_nsfw"
 
-    /** Object-detection model. Registered as a [MLDetectorEngine], not [MLEngine]. */
+    /** Object-detection models. Registered as [MLDetectorEngine], not [MLEngine]. */
     const val NUDENET = "nudenet"
+    const val NUDENET_320N = "nudenet_320n"
+    const val ERAX = "erax_nsfw"
+
+    /** Ultra-compact SOTA mobile classifiers. */
+    const val MARQO = "marqo_nsfw"
+    const val VIDDEXA = "viddexa_nsfw"
 }

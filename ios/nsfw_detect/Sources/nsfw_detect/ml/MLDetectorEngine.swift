@@ -83,9 +83,11 @@ struct BodyPartDetectionNative {
             .uppercased()
 
         switch normalized {
-        case "FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA_EXPOSED", "ANUS_EXPOSED":
+        case "FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA_EXPOSED", "ANUS_EXPOSED",
+             "PENIS", "VAGINA", "ANUS", "MAKE_LOVE":
             return "explicitNudity"
-        case "FEMALE_BREAST_EXPOSED", "MALE_BREAST_EXPOSED", "BUTTOCKS_EXPOSED":
+        case "FEMALE_BREAST_EXPOSED", "MALE_BREAST_EXPOSED", "BUTTOCKS_EXPOSED",
+             "NIPPLE":
             return "nudity"
         case "FEMALE_GENITALIA_COVERED", "FEMALE_BREAST_COVERED",
              "BUTTOCKS_COVERED", "ANUS_COVERED":

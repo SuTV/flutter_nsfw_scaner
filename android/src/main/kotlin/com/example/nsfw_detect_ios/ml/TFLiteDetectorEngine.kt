@@ -57,6 +57,15 @@ class TFLiteDetectorEngine(
     private val inputSize: Int =
         (descriptor.metadata["inputSize"] as? Number)?.toInt() ?: DEFAULT_INPUT_SIZE
 
+    private val classLabels: List<String> =
+        (descriptor.metadata["classLabels"] as? List<*>)
+            ?.mapNotNull { it?.toString()?.trim()?.uppercase()?.takeIf(String::isNotEmpty) }
+            ?.takeIf { it.isNotEmpty() }
+            ?: NUDENET_LABELS
+
+    private val numClasses: Int = classLabels.size
+    private val expectedChannels: Int = 4 + numClasses
+
     private var minConfidence: Float = 0.25f
 
     override val loadedDelegate: String?
@@ -359,32 +368,123 @@ class TFLiteDetectorEngine(
         }
         inputBuffer.rewind()
 
-        val outShape = interp.getOutputTensor(0).shape() // [1, 22, A]
-        require(outShape.size == 3 && outShape[1] == CHANNELS) {
-            "Unexpected detector output shape ${outShape.contentToString()}; expected [1, $CHANNELS, A]"
+        val outShape = interp.getOutputTensor(0).shape()
+        require(outShape.size == 3) {
+            "Unexpected detector output shape ${outShape.contentToString()}; expected 3D tensor"
         }
-        val numAnchors = outShape[2]
+
+        val dim1 = outShape[1]
+        val dim2 = outShape[2]
+        if (dim2 == 6 && dim1 in 1..300 && expectedChannels != 6) {
+            var nmsOut = scratchOutput
+            if (nmsOut == null ||
+                nmsOut.isEmpty() ||
+                nmsOut[0].size != dim1 ||
+                nmsOut[0][0].size != 6
+            ) {
+                nmsOut = Array(1) { Array(dim1) { FloatArray(6) } }
+                scratchOutput = nmsOut
+            }
+            interp.run(inputBuffer, nmsOut)
+            return parseEmbeddedNms(nmsOut[0], targetW, targetH, padX, padY, scaledW, scaledH)
+        }
+
+        val channelsFirst = when {
+            dim1 == expectedChannels && dim2 != expectedChannels -> true
+            dim2 == expectedChannels && dim1 != expectedChannels -> false
+            else -> throw IllegalArgumentException(
+                "Unexpected detector output shape ${outShape.contentToString()}; expected [1, $expectedChannels, A] or [1, A, $expectedChannels]",
+            )
+        }
         var output = scratchOutput
         if (output == null ||
             output.isEmpty() ||
-            output[0].size != CHANNELS ||
-            output[0][0].size != numAnchors
+            output[0].size != dim1 ||
+            output[0][0].size != dim2
         ) {
-            output = Array(1) { Array(CHANNELS) { FloatArray(numAnchors) } }
+            output = Array(1) { Array(dim1) { FloatArray(dim2) } }
             scratchOutput = output
         }
         interp.run(inputBuffer, output)
-        return parseAndNms(output[0], numAnchors, targetW, targetH, padX, padY, scaledW, scaledH)
+        val numAnchors = if (channelsFirst) dim2 else dim1
+        return parseAndNms(
+            output[0],
+            numAnchors,
+            channelsFirst,
+            targetW,
+            targetH,
+            padX,
+            padY,
+            scaledW,
+            scaledH,
+        )
+    }
+
+    private fun parseEmbeddedNms(
+        rows: Array<FloatArray>,
+        targetW: Int,
+        targetH: Int,
+        padX: Int,
+        padY: Int,
+        scaledW: Int,
+        scaledH: Int,
+    ): List<BodyPartDetection> {
+        var maxCoord = 0f
+        for (r in rows) {
+            val score = r[4]
+            if (!score.isFinite() || score < minConfidence) continue
+            if (!r[0].isFinite() || !r[1].isFinite() || !r[2].isFinite() || !r[3].isFinite()) continue
+            maxCoord = maxOf(maxCoord, abs(r[0]), abs(r[1]), abs(r[2]), abs(r[3]))
+        }
+        val norm = maxCoord <= 2.0f
+        val results = ArrayList<BodyPartDetection>()
+        for (r in rows) {
+            val score = r[4]
+            val rawCls = r[5]
+            if (!score.isFinite() || !rawCls.isFinite() || score < minConfidence) continue
+            if (!r[0].isFinite() || !r[1].isFinite() || !r[2].isFinite() || !r[3].isFinite()) continue
+            val clsIdx = rawCls.roundToInt()
+            val label = classLabels.getOrNull(clsIdx) ?: continue
+            val x0Px = if (norm) r[0] * targetW else r[0]
+            val y0Px = if (norm) r[1] * targetH else r[1]
+            val x1Px = if (norm) r[2] * targetW else r[2]
+            val y1Px = if (norm) r[3] * targetH else r[3]
+            val xMin = ((x0Px - padX) / scaledW).coerceIn(0f, 1f)
+            val yMin = ((y0Px - padY) / scaledH).coerceIn(0f, 1f)
+            val xMax = ((x1Px - padX) / scaledW).coerceIn(0f, 1f)
+            val yMax = ((y1Px - padY) / scaledH).coerceIn(0f, 1f)
+            if (xMax <= xMin || yMax <= yMin) continue
+            results.add(
+                BodyPartDetection(
+                    label = label,
+                    confidence = score,
+                    x = xMin,
+                    y = yMin,
+                    width = (xMax - xMin).coerceAtLeast(0f),
+                    height = (yMax - yMin).coerceAtLeast(0f),
+                    aggregatedCategory = BodyPartDetection.aggregateCategoryFor(label),
+                ),
+            )
+        }
+        if (results.size > 1) {
+            results.sortByDescending { it.confidence }
+        }
+        return if (results.size > MAX_DETECTIONS) {
+            results.subList(0, MAX_DETECTIONS).toList()
+        } else {
+            results
+        }
     }
 
     /**
-     * Parse YOLOv8 raw output, invert letterbox padding back into source `[0, 1]`
+     * Parse YOLOv8 / YOLO11 raw output, invert letterbox padding back into source `[0, 1]`
      * coordinates, and apply class-aware NMS. Handles both normalized `[0, 1]`
-     * and pixel-space TFLite YOLOv8 exports cleanly.
+     * and pixel-space TFLite exports cleanly.
      */
     private fun parseAndNms(
         out: Array<FloatArray>,
         numAnchors: Int,
+        channelsFirst: Boolean,
         targetW: Int,
         targetH: Int,
         padX: Int,
@@ -395,22 +495,45 @@ class TFLiteDetectorEngine(
         val rawCandidates = ArrayList<RawBox>(64)
         var maxCoord = 0f
         for (i in 0 until numAnchors) {
-            // Argmax over class scores (channels 4..21).
             var bestScore = 0f
             var bestClass = -1
-            for (c in 0 until NUM_CLASSES) {
-                val s = out[4 + c][i]
-                if (s > bestScore) {
-                    bestScore = s
-                    bestClass = c
+            if (channelsFirst) {
+                for (c in 0 until numClasses) {
+                    val s = out[4 + c][i]
+                    if (s.isFinite() && s > bestScore) {
+                        bestScore = s
+                        bestClass = c
+                    }
+                }
+            } else {
+                val anchorRow = out[i]
+                for (c in 0 until numClasses) {
+                    val s = anchorRow[4 + c]
+                    if (s.isFinite() && s > bestScore) {
+                        bestScore = s
+                        bestClass = c
+                    }
                 }
             }
-            if (bestClass < 0 || bestScore < minConfidence) continue
+            if (bestClass < 0 || !bestScore.isFinite() || bestScore < minConfidence) continue
 
-            val cx = out[0][i]
-            val cy = out[1][i]
-            val w = out[2][i]
-            val h = out[3][i]
+            val cx: Float
+            val cy: Float
+            val w: Float
+            val h: Float
+            if (channelsFirst) {
+                cx = out[0][i]
+                cy = out[1][i]
+                w = out[2][i]
+                h = out[3][i]
+            } else {
+                val anchorRow = out[i]
+                cx = anchorRow[0]
+                cy = anchorRow[1]
+                w = anchorRow[2]
+                h = anchorRow[3]
+            }
+            if (!cx.isFinite() || !cy.isFinite() || !w.isFinite() || !h.isFinite()) continue
             maxCoord = maxOf(maxCoord, abs(cx), abs(cy), abs(w), abs(h))
             rawCandidates.add(RawBox(cx, cy, w, h, bestScore, bestClass))
         }
@@ -447,7 +570,7 @@ class TFLiteDetectorEngine(
 
         val results = ArrayList<BodyPartDetection>(kept.size)
         for (b in kept) {
-            val label = NUDENET_LABELS.getOrNull(b.classIndex) ?: continue
+            val label = classLabels.getOrNull(b.classIndex) ?: continue
             results.add(
                 BodyPartDetection(
                     label = label,
@@ -565,18 +688,14 @@ class TFLiteDetectorEngine(
         val score: Float, val classIndex: Int,
     )
 
-    private companion object {
-        const val TAG = "NSFW-TFLiteDetector"
-        const val DEFAULT_INPUT_SIZE = 640
-        const val NUM_CLASSES = 18
-        const val CHANNELS = 4 + NUM_CLASSES   // YOLOv8: 4 bbox + 18 classes
-        const val IOU_THRESHOLD = 0.45f
-        const val MAX_DETECTIONS = 100
+    companion object {
+        private const val TAG = "NSFW-TFLiteDetector"
+        private const val DEFAULT_INPUT_SIZE = 640
+        private const val IOU_THRESHOLD = 0.45f
+        private const val MAX_DETECTIONS = 100
 
         /**
-         * Canonical NudeNet 18-class label table. Order MUST match the
-         * ultralytics export's `names` dict. Verified against the v3.4-weights
-         * 640m.pt checkpoint at conversion time.
+         * Canonical NudeNet 18-class label table (both 640m and 320n).
          */
         val NUDENET_LABELS = listOf(
             "FEMALE_GENITALIA_COVERED",
@@ -597,6 +716,17 @@ class TFLiteDetectorEngine(
             "ANUS_COVERED",
             "FEMALE_BREAST_COVERED",
             "BUTTOCKS_COVERED",
+        )
+
+        /**
+         * Canonical EraX-Anti-NSFW-V1.1 YOLO11n 5-class label table.
+         */
+        val ERAX_LABELS = listOf(
+            "ANUS",
+            "MAKE_LOVE",
+            "NIPPLE",
+            "PENIS",
+            "VAGINA",
         )
     }
 }

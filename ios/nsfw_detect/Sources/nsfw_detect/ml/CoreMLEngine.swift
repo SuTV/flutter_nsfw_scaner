@@ -181,21 +181,14 @@ final class CoreMLEngine: MLEngine {
             guard let results = request.results, !results.isEmpty else { return .unknown }
 
             // Case 1: classifier models emit `VNClassificationObservation`.
-            // Vision passes through raw logits for ViT classifiers
-            // (Falconsai/AdamCodd) — apply softmax client-side so downstream
-            // consumers see [0, 1].
+            // Legacy ViT exports emit raw logits whereas v2 exports bake softmax
+            // into the graph — detect logits vs probabilities before aggregating.
             if let classificationResults = results as? [VNClassificationObservation] {
-                let raws  = classificationResults.map { Float($0.confidence) }
-                let probs = Self.softmax(raws)
-                let labels = zip(classificationResults, probs)
-                    .sorted { $0.1 > $1.1 }
-                    .map { (obs, prob) in
-                        NsfwClassification.Label(
-                            category:   NsfwClassification.canonicalCategory(obs.identifier),
-                            confidence: prob
-                        )
-                    }
-                return NsfwClassification(labels: labels)
+                let raws = classificationResults.map { Float($0.confidence) }
+                let probs = Self.normaliseProbabilitiesOrLogits(raws)
+                let pairs = Array(zip(classificationResults.map { $0.identifier }, probs))
+                let labels = NsfwClassification.aggregateCategoryProbabilities(pairs)
+                return labels.isEmpty ? .unknown : NsfwClassification(labels: labels)
             }
 
             // Case 2: feature-value outputs with MultiArray (e.g. OpenNSFW2:
@@ -329,71 +322,77 @@ final class CoreMLEngine: MLEngine {
         return results
     }
 
-    /// If the pair already looks like probabilities (both in `[0, 1]` and
-    /// summing to ~1), return as-is. Otherwise treat as logits and apply a
-    /// 2-element softmax. OpenNSFW2 emits softmaxed values straight from
-    /// its TFLite/CoreML graph — running softmax on those would compress
-    /// 0.95 → 0.71 and shift NSFW classifications below the 0.7 threshold.
-    /// ViT classifiers (AdamCodd, Falconsai) emit raw logits and need it.
-    private static func normaliseConfidencePair(_ a: Float, _ b: Float) -> (Float, Float) {
-        let sum = a + b
-        let bothInRange = a >= 0 && a <= 1 && b >= 0 && b <= 1
-        let looksLikeProbs = bothInRange && abs(sum - 1.0) < 0.05
-        if looksLikeProbs { return (a, b) }
-        let probs = softmax([a, b])
-        return (probs[0], probs[1])
+    /// Normalise an N-element vector that may already be probabilities in `[0, 1]`
+    /// summing to `~1.0` (e.g. OpenNSFW2 or pre-softmaxed graphs) or raw logits
+    /// (ViT / EfficientNet classifiers).
+    private static func normaliseProbabilitiesOrLogits(_ values: [Float]) -> [Float] {
+        guard !values.isEmpty else { return [] }
+        let allInRange = values.allSatisfy { $0.isFinite && $0 >= -0.001 && $0 <= 1.001 }
+        let sum = values.reduce(0, +)
+        if allInRange && abs(sum - 1.0) < 0.05 {
+            return values.map { min(1.0, max(0.0, $0)) }
+        }
+        return softmax(values)
     }
 
     /// Numerically-stable softmax. Subtracts the max before exponentiation to
-    /// avoid overflow when logits are large positive (common with ViT).
+    /// avoid overflow when logits are large positive (common with ViT), and
+    /// drops individual non-finite entries to match Android's TFLiteEngine.
     private static func softmax(_ values: [Float]) -> [Float] {
         guard !values.isEmpty else { return [] }
-        let maxVal = values.max() ?? 0
-        let exps   = values.map { Foundation.exp($0 - maxVal) }
-        let sum    = exps.reduce(0, +)
-        guard sum > 0 else {
+        guard let maxVal = values.filter(\.isFinite).max() else {
             return Array(repeating: 1.0 / Float(values.count), count: values.count)
         }
-        return exps.map { $0 / sum }
+        let exps = values.map { v -> Float in
+            v.isFinite ? Foundation.exp(v - maxVal) : 0
+        }
+        let sum = exps.reduce(0, +)
+        guard sum > 0, sum.isFinite else {
+            return Array(repeating: 1.0 / Float(values.count), count: values.count)
+        }
+        return exps.map { min(1.0, max(0.0, $0 / sum)) }
     }
 
-    /// Parse MultiArray output. All currently supported models are 2-class:
-    ///   - OpenNSFW2:   [safe, nudity]                — already softmaxed
-    ///   - Falconsai:   [normal, nsfw]   (semantic: [safe, nudity]) — RAW LOGITS
-    ///   - AdamCodd:    [sfw, nsfw]      (semantic: [safe, nudity]) — RAW LOGITS
-    ///
-    /// `classifier_config`-built ViT models emit raw logits in the
-    /// MultiArray. The batch-prediction path goes through here (Vision's
-    /// VNClassificationObservation only fires on the per-image fallback),
-    /// so we detect logits-vs-probabilities at parse time and softmax
-    /// when needed. Without this, AdamCodd / Falconsai produce values
-    /// like nudity=357%, safe=-240% in batched scans.
+    /// Parse MultiArray output for 2-class (`[safe, nudity]`), 4-class canonical
+    /// (`[safe, suggestive, nudity, explicitNudity]`), or custom `metadata["classLabels"]`
+    /// multi-class classifiers (e.g. Viddexa 5-class).
     private func parseMultiArrayOutput(_ array: MLMultiArray) -> [NsfwClassification.Label] {
         let count = array.count
+        guard count > 0 else { return [] }
+
+        var rawValues: [Float] = []
+        rawValues.reserveCapacity(count)
+        for idx in 0..<count {
+            rawValues.append(Float(truncating: array[idx]))
+        }
+        let probs = Self.normaliseProbabilitiesOrLogits(rawValues)
+
+        if let metaLabels = descriptor.metadata["classLabels"] as? [String],
+           metaLabels.count == count {
+            let pairs = Array(zip(metaLabels, probs))
+            return NsfwClassification.aggregateCategoryProbabilities(pairs)
+        }
 
         if count == 2 {
-            let raw0 = Float(truncating: array[0])
-            let raw1 = Float(truncating: array[1])
-            let (sfwConf, nsfwConf) = Self.normaliseConfidencePair(raw0, raw1)
             return [
-                NsfwClassification.Label(category: "safe",   confidence: sfwConf),
-                NsfwClassification.Label(category: "nudity", confidence: nsfwConf),
+                NsfwClassification.Label(category: "safe",   confidence: probs[0]),
+                NsfwClassification.Label(category: "nudity", confidence: probs[1]),
             ].sorted { $0.confidence > $1.confidence }
         }
 
-        // Defensive fallback for unexpected output shapes — collapse to a
-        // 2-class view by treating index 0 as safe and the last as nsfw.
-        if count > 0 {
-            let raw0   = Float(truncating: array[0])
-            let raw1   = count > 1 ? Float(truncating: array[count - 1]) : (1.0 - raw0)
-            let (sfwConf, nsfwConf) = Self.normaliseConfidencePair(raw0, raw1)
-            return [
-                NsfwClassification.Label(category: "safe",   confidence: sfwConf),
-                NsfwClassification.Label(category: "nudity", confidence: nsfwConf),
-            ].sorted { $0.confidence > $1.confidence }
+        if count == 4 {
+            let canonical4 = ["safe", "suggestive", "nudity", "explicitNudity"]
+            return Array(zip(canonical4, probs))
+                .map { NsfwClassification.Label(category: $0.0, confidence: $0.1) }
+                .sorted { $0.confidence > $1.confidence }
         }
 
-        return []
+        let sfwConf  = probs[0]
+        let nsfwConf = count > 1 ? probs[count - 1] : max(0, 1.0 - sfwConf)
+        return [
+            NsfwClassification.Label(category: "safe",   confidence: sfwConf),
+            NsfwClassification.Label(category: "nudity", confidence: nsfwConf),
+        ].sorted { $0.confidence > $1.confidence }
     }
 
     // MARK: - Helpers

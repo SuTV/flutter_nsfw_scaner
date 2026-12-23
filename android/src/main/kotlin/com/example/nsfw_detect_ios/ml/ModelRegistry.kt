@@ -418,6 +418,7 @@ class ModelRegistry private constructor(appContext: Context) {
         // The user hosts the converted artefact themselves. Default URL is a
         // placeholder following the existing release naming pattern.
         val nudenetDefault = "https://github.com/nexas105/flutter_nsfw_scaner/releases/download/models-v1/NudeNetDetector.tflite.zip"
+        val defaultReleaseBase = nudenetDefault.removeSuffix("/NudeNetDetector.tflite.zip")
         val nudenet = ModelDescriptorNative(
             id = ModelIds.NUDENET,
             displayName = "NudeNet (Detection)",
@@ -433,6 +434,73 @@ class ModelRegistry private constructor(appContext: Context) {
             downloadSizeBytes = 48_000_000L,
         )
         registerDetector(nudenet) { TFLiteDetectorEngine(appContext, it) }
+
+        val nudenet320n = ModelDescriptorNative(
+            id = ModelIds.NUDENET_320N,
+            displayName = "NudeNet 320n (Compact Detection)",
+            description = "Ultra-compact 18-class body-part detector (YOLOv8n, 320). ~2.6 MB download.",
+            version = "3.4",
+            bundleResourceName = "NudeNet320n",
+            metadata = mapOf(
+                "inputSize" to 320,
+                "framework" to "TFLite",
+                "kind" to "detector",
+            ),
+            downloadUrl = resolveDownloadUrl(ModelIds.NUDENET_320N, "$defaultReleaseBase/NudeNet320n.tflite.zip"),
+            downloadSizeBytes = 2_607_466L,
+        )
+        registerDetector(nudenet320n) { TFLiteDetectorEngine(appContext, it) }
+
+        val erax = ModelDescriptorNative(
+            id = ModelIds.ERAX,
+            displayName = "EraX YOLO11n (Anatomical Detection)",
+            description = "Ultra-compact 5-class explicit anatomical detector (YOLO11n, 640). ~2.3 MB download.",
+            version = "1.1",
+            bundleResourceName = "EraXYolo11n",
+            metadata = mapOf(
+                "inputSize" to 640,
+                "framework" to "TFLite",
+                "kind" to "detector",
+                "classLabels" to TFLiteDetectorEngine.ERAX_LABELS,
+            ),
+            downloadUrl = resolveDownloadUrl(ModelIds.ERAX, "$defaultReleaseBase/EraXYolo11n.tflite.zip"),
+            downloadSizeBytes = 2_328_223L,
+        )
+        registerDetector(erax) { TFLiteDetectorEngine(appContext, it) }
+
+        val marqo = ModelDescriptorNative(
+            id = ModelIds.MARQO,
+            displayName = "Marqo ViT-Tiny 384 NSFW",
+            description = "Fast high-accuracy ViT-Tiny 384 NSFW classifier. ~5.6 MB INT8 download.",
+            version = "1.0",
+            bundleResourceName = "MarqoNSFW",
+            metadata = mapOf(
+                "inputSize" to 384,
+                "outputSize" to 2,
+                "framework" to "TFLite",
+                "classLabels" to listOf("safe", "nudity"),
+            ),
+            downloadUrl = resolveDownloadUrl(ModelIds.MARQO, "$defaultReleaseBase/MarqoNSFW.tflite.zip"),
+            downloadSizeBytes = 5_599_173L,
+        )
+        register(marqo) { TFLiteEngine(appContext, it) }
+
+        val viddexa = ModelDescriptorNative(
+            id = ModelIds.VIDDEXA,
+            displayName = "Viddexa 5-Class NSFW Mini",
+            description = "Multi-class grey-zone NSFW arbiter (safe/suggestive/nudity/explicit). ~16.4 MB INT8 download.",
+            version = "2.0",
+            bundleResourceName = "ViddexaNSFW",
+            metadata = mapOf(
+                "inputSize" to 380,
+                "outputSize" to 4,
+                "framework" to "TFLite",
+                "classLabels" to listOf("safe", "suggestive", "nudity", "explicitNudity"),
+            ),
+            downloadUrl = resolveDownloadUrl(ModelIds.VIDDEXA, "$defaultReleaseBase/ViddexaNSFW.tflite.zip"),
+            downloadSizeBytes = 16_428_145L,
+        )
+        register(viddexa) { TFLiteEngine(appContext, it) }
     }
 
     companion object {
